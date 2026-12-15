@@ -1101,9 +1101,9 @@ int main(int argc, char **argv)
 
     while (running) {
         events_this_poll = 0;
-        int ingress_work = ring_buffer__poll(ingress_rb, 0);
+        int ingress_work = ring_buffer__consume(ingress_rb); // not poll(): epoll needs wakeups, which BPF_RB_NO_WAKEUP suppresses
         events_this_poll = 0;
-        int egress_work = ring_buffer__poll(egress_rb, 0);
+        int egress_work = ring_buffer__consume(egress_rb); // not poll(): epoll needs wakeups, which BPF_RB_NO_WAKEUP suppresses
         int total_work = ingress_work + egress_work;
 
         iterations_since_housekeeping++;

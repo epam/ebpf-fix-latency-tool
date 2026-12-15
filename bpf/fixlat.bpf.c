@@ -140,7 +140,7 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
         if (found_tag11_end) {
             if (req.ord_id_len > 0) {
                 req.timestamp_ns = bpf_ktime_get_ns();
-                bpf_ringbuf_output(ringbuf, &req, sizeof(req), 0);
+                bpf_ringbuf_output(ringbuf, &req, sizeof(req), BPF_RB_NO_WAKEUP); // userspace busy-polls; a wakeup is an irq_work IPI on the sending CPU
 
                 // Track successful tag 11 extraction
                 if (st) {
