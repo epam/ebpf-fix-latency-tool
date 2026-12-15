@@ -79,6 +79,9 @@ static uint64_t forced_evicted = 0;
 
 static void on_sig(int s){ (void)s; running=false; }
 
+static FILE *request_log = NULL;   // -w: per-request "in_ns out_ns ord_id"
+static const char *hist_path = NULL; // -o: cumulative histogram "bucket_upper_ns count" on exit
+
 // Idle strategy function pointer type
 typedef void (*idle_strategy_fn)(uint64_t idle_count);
 
@@ -144,6 +147,7 @@ static void disable_raw_mode(void) {
 
 // Handle keyboard input
 static void handle_keyboard(void) {
+    if (!termios_saved) return;
     char c;
     if (read(STDIN_FILENO, &c, 1) == 1) {
         if (c == ' ') {
@@ -278,6 +282,9 @@ static int handle_egress_tag11(void *ctx, void *data, size_t len) {
         } else {
             uint64_t latency_ns = req->timestamp_ns - inbound_ts_ns;
             record_latency(latency_ns);
+            if (request_log)
+                fprintf(request_log, "%llu %llu %.*s\n", (unsigned long long)inbound_ts_ns,
+                        (unsigned long long)req->timestamp_ns, req->ord_id_len, (const char *)req->ord_id);
         }
     } else {
         mismatch_count++;
@@ -860,6 +867,9 @@ static void usage(const char *p){
         "  -c  Pin userspace thread to CPU core (optional)\n"
         "  -x  Maximum latency to track in milliseconds (default: 100)\n"
         "  -s  Idle strategy: 'spin' (busy-spin) or 'backoff' (default, progressive backoff)\n"
+        "  -d  Exit after this many seconds (default: run until ESC/SIGINT)\n"
+        "  -o  On exit, write cumulative histogram as 'bucket_upper_ns count' lines\n"
+        "  -w  Write every matched request as 'in_ns out_ns tag11' lines (CLOCK_MONOTONIC)\n"
         "  -v  Show version and exit\n", VERSION, p);
 }
 
@@ -868,9 +878,10 @@ int main(int argc, char **argv)
     const char *iface=NULL;
     uint16_t port_min=0, port_max=0;
     int cpu_core = -1;
+    double duration_sec = 0;
     int opt;
 
-    while ((opt=getopt(argc, argv, "i:p:r:m:t:c:x:s:v")) != -1) {
+    while ((opt=getopt(argc, argv, "i:p:r:m:t:c:x:s:d:o:w:v")) != -1) {
         switch (opt) {
             case 'i': iface=optarg; break;
             case 'p':
@@ -896,6 +907,13 @@ int main(int argc, char **argv)
                     usage(argv[0]);
                     return 1;
                 }
+                break;
+            case 'd': duration_sec=atof(optarg); break;
+            case 'o': hist_path=optarg; break;
+            case 'w':
+                request_log=fopen(optarg, "w");
+                if (!request_log) { perror(optarg); return 1; }
+                setvbuf(request_log, NULL, _IOFBF, 1 << 22);
                 break;
             case 'v': printf("ebpf-fix-latency-tool v%s\n", VERSION); return 0;
             default: usage(argv[0]); return 1;
@@ -1011,7 +1029,8 @@ int main(int argc, char **argv)
 
     DECLARE_LIBBPF_OPTS(bpf_tc_hook, ing, .ifindex=ifindex, .attach_point=BPF_TC_INGRESS);
     DECLARE_LIBBPF_OPTS(bpf_tc_hook, egr, .ifindex=ifindex, .attach_point=BPF_TC_EGRESS);
-    bpf_tc_hook_create(&ing); // May fail if already exists, ignore
+    // One clsact qdisc serves both directions: the second create returns -EEXIST
+    bool created_clsact = bpf_tc_hook_create(&ing) == 0;
     bpf_tc_hook_create(&egr);
 
     DECLARE_LIBBPF_OPTS(bpf_tc_opts, ing_o, .prog_fd=bpf_program__fd(skel->progs.handle_ingress_headers));
@@ -1072,6 +1091,7 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t last_report_ns = timespec_to_ns(&ts);
     uint64_t last_cleanup_ns = last_report_ns;
+    uint64_t stop_ns = duration_sec > 0 ? last_report_ns + (uint64_t)(duration_sec * NANOS_IN_SECOND) : UINT64_MAX;
 
     double cleanup_interval_sec = 0.5;
 
@@ -1081,9 +1101,9 @@ int main(int argc, char **argv)
 
     while (running) {
         events_this_poll = 0;
-        int ingress_work = ring_buffer__poll(ingress_rb, 0);
+        int ingress_work = ring_buffer__consume(ingress_rb); // not poll(): epoll needs wakeups, which BPF_RB_NO_WAKEUP suppresses
         events_this_poll = 0;
-        int egress_work = ring_buffer__poll(egress_rb, 0);
+        int egress_work = ring_buffer__consume(egress_rb); // not poll(): epoll needs wakeups, which BPF_RB_NO_WAKEUP suppresses
         int total_work = ingress_work + egress_work;
 
         iterations_since_housekeeping++;
@@ -1115,8 +1135,11 @@ int main(int argc, char **argv)
             last_cleanup_ns = now_ns;
         }
 
+        if (now_ns >= stop_ns)
+            running = false;
+
         double report_elapsed_sec = (now_ns - last_report_ns) / (double)NANOS_IN_SECOND;
-        if (report_elapsed_sec >= report_every_sec) {
+        if (report_elapsed_sec >= report_every_sec || !running) {
             snapshot(fd_stats, report_elapsed_sec);
             last_report_ns = now_ns;
         }
@@ -1124,13 +1147,29 @@ int main(int argc, char **argv)
 
     // Clean up
     disable_raw_mode();
+    dump_cumulative_histogram();
+    if (request_log)
+        fclose(request_log);
+    if (hist_path) {
+        FILE *h = fopen(hist_path, "w");
+        if (h) {
+            for (uint64_t i = 0; i < num_buckets; i++)
+                if (cumulative_histogram[i])
+                    fprintf(h, "%llu %llu\n", (unsigned long long)hdr_index_to_value(i), (unsigned long long)cumulative_histogram[i]);
+            fclose(h);
+        }
+    }
     ring_buffer__free(ingress_rb);
     ring_buffer__free(egress_rb);
 
     bpf_tc_detach(&ing, &ing_o);
     bpf_tc_detach(&egr, &egr_o);
-    bpf_tc_hook_destroy(&ing);
-    bpf_tc_hook_destroy(&egr);
+    // Destroying a single attach point only flushes its filters (including other programs');
+    // the qdisc is removed only for INGRESS|EGRESS, and only if this run created it.
+    if (created_clsact) {
+        DECLARE_LIBBPF_OPTS(bpf_tc_hook, both, .ifindex=ifindex, .attach_point=BPF_TC_INGRESS | BPF_TC_EGRESS);
+        bpf_tc_hook_destroy(&both);
+    }
     fixlat_bpf__destroy(skel);
 
     // Free pending map and histogram
