@@ -19,18 +19,20 @@ sudo install -m 755 ebpf-fix-latency-tool-static /usr/local/bin/ebpf-fix-latency
 sudo ebpf-fix-latency-tool -i eth0 -p 8080 -r 5
 ```
 
-The static binary (~2.3MB) has zero runtime dependencies. Works on any Linux with kernel 5.10+ and BPF support.
+The static binary (~2.3MB) has zero runtime dependencies. Works on any Linux with kernel 6.8+ and BPF support.
 
 ## Building From Source
 
 ### Prerequisites
+
+clang 18 or newer (the eBPF program is built with `-mcpu=v4`).
 
 Ubuntu/Debian:
 ```bash
 sudo apt install -y clang llvm libbpf-dev libelf-dev bpftool zlib1g-dev libzstd-dev
 ```
 
-RHEL/Amazon Linux:
+RHEL/Amazon Linux 2023:
 ```bash
 sudo dnf install -y clang llvm libbpf-devel kernel-devel bpftool
 ```
@@ -116,7 +118,7 @@ Common options in `ExecStart`:
 
 ## Kernel Requirements
 
-Minimum kernel 5.10. Tested on Ubuntu 24.04 (6.14) and Amazon Linux 2 (5.10).
+Minimum kernel 6.8. Tested on Ubuntu 24.04 (6.14) and Amazon Linux 2023 (6.12).
 
 Required features (enabled by default on modern distros):
 - CONFIG_BPF=y
@@ -176,8 +178,6 @@ The tool requires root to load eBPF programs. If you want to avoid full root, us
 ```bash
 sudo setcap cap_bpf,cap_net_admin,cap_sys_admin+eip /usr/local/bin/ebpf-fix-latency-tool
 ```
-
-(Note: CAP_BPF needs kernel 5.8+. Use CAP_SYS_ADMIN on older kernels.)
 
 The tool only monitors traffic, doesn't generate any. No firewall changes needed.
 
