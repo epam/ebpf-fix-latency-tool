@@ -167,7 +167,7 @@ Distribution:
 - **hooks**: TC hook invocations (all-time cumulative)
 - **scanned**: Packets that passed filters and started Tag 11 payload scanning (all-time cumulative)
 - **filters**: Packets dropped by filters (empty payload or too small - minimum 32 bytes)
-- **fragmented**: Non-linear packets that required linearization (only shown if non-zero). Common on egress (GSO), rare on ingress (GRO)
+- **fragmented**: Non-linear packets, read in chunks with `bpf_skb_load_bytes()` (only shown if non-zero). Common on egress (GSO), rare on ingress (GRO)
 
 ### Latency Stats (printed second)
 ```
@@ -312,9 +312,8 @@ The program automatically cleans up on exit (Ctrl+C or ESC key).
 - **Tag 11 correlation only**: The tool uses FIX Tag 11 (ClOrdID) exclusively for correlating inbound requests with outbound responses. Other FIX tags (e.g., Tag 37 OrderID, Tag 41 OrigClOrdID) are not supported for correlation.
 - **Duplicate Tag 11 handling**: Userspace collection logic does not support duplicate inbound Tag 11 values. For outbound messages, only the first occurrence of a duplicate Tag 11 is processed. This works well for OMS systems that require unique order IDs (Tag 11) and may respond with multiple execution reports for each order (only the first response counts for order ack latency).
 - **Fragmented FIX messages**: Partially supported. If a Tag 11 field is split across TCP packets (e.g., `\x01 11=` in one packet, `ORDER123\x01` in the next), the parser will miss it. Tag 11 must be complete within a single TCP packet.
-- **Non-linear SKBs (GRO/LRO)**: The tool automatically detects and linearizes fragmented packets on both ingress and egress. Fragmentation is rare on ingress (occurs with GRO/Large Receive Offload enabled) but common on egress (GSO/Generic Segmentation Offload). Fragmentation events are tracked in the `fragmented` counter. If high fragmentation is observed on ingress, this may indicate GRO is enabled on the interface.
+- **Non-linear SKBs (GRO/GSO)**: The payload is copied in chunks with `bpf_skb_load_bytes()`, so non-linear packets are scanned without being modified or reallocated. They are rare on ingress (GRO) but the norm on egress (GSO). They are counted in the `fragmented` counter.
 - **Request-response model**: Expects at least one response message for each inbound request. Multiple responses per request are not explicitly handled.
-- **Max packet size**: 1500 bytes (no jumbo frame support)
 - **Max Tag 11 scanning depth**: 1792 bytes per packet (256 bytes × 7 tail call stages)
 - **Tag 11 value length**: Maximum 24 bytes (FIXLAT_MAX_TAGVAL_LEN)
 - **Concurrent pending requests**: Maximum 16,384 unique Tag 11 values awaiting responses at any given moment (configurable via `-m`). Stale entries are automatically evicted after 500ms timeout (configurable via `-t`). When at limit, oldest entries are evicted to make room.
