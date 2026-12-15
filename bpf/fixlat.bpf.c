@@ -67,11 +67,20 @@ static __always_inline void stat_inc(__u64 *field) { (*field)++; }
 #define CB_SCAN_START   1
 #define CB_MAGIC_MARKER 0xBEBE  
 #define PER_CALL_SCAN_DEPTH 256
+// A tag 11 that starts in the last scanned byte still needs its value and the closing SOH
+#define CHUNK_LEN (PER_CALL_SCAN_DEPTH + FIXLAT_MAX_TAGVAL_LEN + 1)
 
-// We do not support Jumbo MTU 
-#define MTU_REASONABLE_MAX 1522
+// Per-CPU copy of the payload chunk being scanned. TC hooks run with bottom halves disabled, so they don't nest on a CPU.
+struct chunk { __u8 b[CHUNK_LEN]; };
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct chunk);
+} chunk_map SEC(".maps");
 
-// Clean packet scanning function - assumes packet is valid
+// Scans one chunk of the payload, copied with bpf_skb_load_bytes() so that the packet is never modified
+// (pulling a cloned, non-linear TCP skb reallocates and copies it in the sender's context).
 // Only called from payload tail functions (via tail calls)
 static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx, void *ringbuf, void *jump_table, bool is_ingress)
 {
@@ -85,84 +94,91 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
         return TC_ACT_OK;
     }
 
-    __u8 *data_start = (__u8 *)(long)skb->data;
-    __u8 *data_end   = (__u8 *)(long)skb->data_end;
-
     __u32 base = skb->cb[CB_SCAN_START];
-    if (base > MTU_REASONABLE_MAX) // otherwise verifier assumes base is [0, 0xffffffff]
+    __u32 len = skb->len;
+    if (base >= len)
+        return TC_ACT_OK; // end of packet (normal)
+    __u32 last = len - base - 1; // bytes to read minus one: older verifiers can bound it from above only
+    if (last >= CHUNK_LEN)
+        last = CHUNK_LEN - 1;
+    asm volatile("" : "+r"(last)); // keep the check below visible to the verifier
+    if (last >= CHUNK_LEN)
         return TC_ACT_OK;
+    __u32 n = last + 1;
+
+    struct chunk *ch = bpf_map_lookup_elem(&chunk_map, &z);
+    if (!ch)
+        return TC_ACT_OK;
+    __u8 *buf = ch->b;
+    if (bpf_skb_load_bytes(skb, base, buf, n) != 0) {
+        if (st) stat_inc(&st->payload_load_fail);
+        return TC_ACT_OK;
+    }
 
     bool found_tag11_start = false;
     __u32 window = 0;
-    __u32 data_offset = base;
+    __u32 i;
 
     #pragma clang loop unroll(disable)
-    for (int i = 0; i < PER_CALL_SCAN_DEPTH; i++, data_offset++) {
-        __u8 *p = data_start + data_offset;
-        if (p + 1 > data_end) // this is how verifier likes it
+    for (i = 0; i < PER_CALL_SCAN_DEPTH; i++) {
+        if (i >= n)
             return TC_ACT_OK; // end of packet (normal)
-        __u8 c = *p;
-
-        window = (window << 8) | c;
-        found_tag11_start = (window == TAG11);
-        if (found_tag11_start) { // Tag 11 begins <SOH>11=
-            break; // data_offset points to '='
+        window = (window << 8) | buf[i];
+        if (window == TAG11) { // Tag 11 begins <SOH>11=
+            found_tag11_start = true;
+            break; // i points to '='
         }
     }
 
+    __u32 next = base + PER_CALL_SCAN_DEPTH - 3; // back off 3 bytes to catch a tag across the chunk boundary
 
     if (found_tag11_start) {
-        bool found_tag11_end = false;
         struct tag11_with_timestamp req = {};
+        bool found_tag11_end = false;
 
         #pragma clang loop unroll(disable)
-        for (int i = 0; i < FIXLAT_MAX_TAGVAL_LEN; i++) {
-            data_offset++;
-
-            __u8 *p = data_start + data_offset;
-            if (p + 1 > data_end) { // this is how verifier likes it
+        for (__u32 j = 0; j < FIXLAT_MAX_TAGVAL_LEN; j++) {
+            __u32 k = i + 1 + j;
+            if (k >= n || k >= CHUNK_LEN) {
                 // Tag 11 value exceeded packet boundary
                 if (st) stat_inc(&st->tag11_too_long);
                 return TC_ACT_OK;
             }
-
-            __u8 c = *p;
-        
+            __u8 c = buf[k];
             if (c == SOH) { // Tag 11 ends
-                req.ord_id_len = i;
+                req.ord_id_len = j;
                 found_tag11_end = true;
+                next = base + k; // the SOH may start the next tag
                 break;
-            } else {  
-                req.ord_id[i] = c;
             }
+            req.ord_id[j] = c;
         }
 
-        if (found_tag11_end) {
-            if (req.ord_id_len > 0) {
-                req.timestamp_ns = bpf_ktime_get_ns();
-                bpf_ringbuf_output(ringbuf, &req, sizeof(req), BPF_RB_NO_WAKEUP); // userspace busy-polls; a wakeup is an irq_work IPI on the sending CPU
-
-                // Track successful tag 11 extraction
-                if (st) {
-                    if (is_ingress)
-                        stat_inc(&st->inbound_total);
-                    else
-                        stat_inc(&st->outbound_total);
-                }
-            }
-        } else {
+        if (!found_tag11_end) {
             // Tag 11 value >= FIXLAT_MAX_TAGVAL_LEN bytes without terminating SOH
             if (st) stat_inc(&st->tag11_too_long);
+            return TC_ACT_OK;
+        }
+        if (req.ord_id_len > 0) {
+            req.timestamp_ns = bpf_ktime_get_ns();
+            bpf_ringbuf_output(ringbuf, &req, sizeof(req), BPF_RB_NO_WAKEUP); // userspace busy-polls; a wakeup is an irq_work IPI on the sending CPU
+
+            // Track successful tag 11 extraction
+            if (st) {
+                if (is_ingress)
+                    stat_inc(&st->inbound_total);
+                else
+                    stat_inc(&st->outbound_total);
+            }
         }
     }
 
-    // Advance scan position for next tail call (back off 3 bytes to avoid missing patterns at boundaries)
-    if (base >= data_offset - 3) {
+    if (next <= base) {
         // Insufficient forward progress - parser is stuck
         if (st) stat_inc(&st->parser_stuck);
         return TC_ACT_OK;
     }
-    skb->cb[CB_SCAN_START] = data_offset - 3;
+    skb->cb[CB_SCAN_START] = next;
 
     bpf_tail_call(skb, jump_table, idx + 1); // Tail call next chunk
     return TC_ACT_OK;
@@ -249,24 +265,13 @@ static __always_inline int validate_and_scan(struct __sk_buff *skb, void *jump_t
     if (!in_range)
         return TC_ACT_OK;
 
-    // Check if packet is fragmented (payload in non-linear buffer)
+    // Payload in non-linear buffers (the norm on egress) is read with bpf_skb_load_bytes(), not pulled
     __u32 linear_len = (__u32)((__u64)data_end - (__u64)data_start);
-    bool is_fragmented = (skb->len > linear_len);
-
-    if (is_fragmented) {
-        if (st) {
-            if (is_ingress)
-                stat_inc(&st->ingress_fragmented);
-            else
-                stat_inc(&st->egress_fragmented);
-        }
-
-        // Linearize fragmented packets so we can scan the full payload
-        int ret = bpf_skb_pull_data(skb, skb->len); // NB: skb data pointers must be reloaded after this call!
-        if (ret != 0) {
-            if (st) stat_inc(&st->payload_defrag_fail);
-            return TC_ACT_OK;
-        }
+    if (st && skb->len > linear_len) {
+        if (is_ingress)
+            stat_inc(&st->ingress_fragmented);
+        else
+            stat_inc(&st->egress_fragmented);
     }
 
     // Track packets that pass all filters and start scanning
