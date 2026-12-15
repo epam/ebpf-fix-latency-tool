@@ -28,8 +28,9 @@ It captures TCP packets at the kernel level, extracts all occurences of FIX Tag 
 eBPF logic is sensitive to verifier constraints (design and tag 11 parsing algorithm heavily influenced by eBPF verifier limitations). The tool was tested on:
 
 * Ubuntu 24.04.3 LTS (kernel 6.14.0-37-generic)
-* Amazon Linux 2 (kernel 5.10.205)
 * Amazon Linux 2023 (kernel 6.12.58-82.121.amzn2023.x86_64)
+
+Minimum kernel is 6.8 since version 1.0 (Amazon Linux 2 and other 5.x kernels are no longer supported).
 
 
 ---
@@ -217,11 +218,14 @@ sudo ./user/ebpf-fix-latency-tool -i lo -p 8080 -r 5
 ## Build
 
 ### Prerequisites
+
+clang 18 or newer (the eBPF program is built with `-mcpu=v4`).
+
 ```bash
 # Ubuntu/Debian
 sudo apt install -y clang llvm libbpf-dev libelf-dev bpftool
 
-# Amazon Linux / RHEL
+# Amazon Linux 2023 / RHEL
 sudo dnf install -y clang llvm libbpf-devel kernel-devel bpftool
 ```
 
@@ -279,12 +283,12 @@ scp ebpf-fix-latency-tool-*.zip user@server:/tmp/
 
 ## Kernel Requirements
 
-- Linux kernel 5.10+ (tested on 6.1+)
+- Linux kernel 6.8+
 - BPF support (CONFIG_BPF=y, CONFIG_BPF_SYSCALL=y)
 - TC support (CONFIG_NET_CLS_BPF=y, CONFIG_NET_SCH_INGRESS=y)
 - BPF JIT (CONFIG_BPF_JIT=y)
 
-All features are enabled by default on modern distributions (Ubuntu 22.04+, Amazon Linux 2023, etc.)
+All features are enabled by default on modern distributions (Ubuntu 24.04+, Amazon Linux 2023 with the 6.12 kernel, etc.). Older distributions such as Amazon Linux 2, Ubuntu 22.04 with its original 5.15 kernel, and Debian 12 are not supported.
 
 ---
 

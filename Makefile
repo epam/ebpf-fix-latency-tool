@@ -31,8 +31,9 @@ vmlinux-regenerate:
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $(VMLINUX)
 	@echo "✓ vmlinux.h regenerated ($(shell wc -l < $(VMLINUX)) lines)"
 
+# -mcpu=v4 (clang 18+, kernel 6.6+): 32-bit ALU/jumps drop the zero-extensions from the scan loop, plus byte swap
 $(BPFOBJ): bpf/fixlat.bpf.c $(VMLINUX)
-	$(BPF_CLANG) -g -Oz -target bpf -D__TARGET_ARCH_x86 -D__BPF__  \
+	$(BPF_CLANG) -g -Oz -target bpf -mcpu=v4 -D__TARGET_ARCH_x86 -D__BPF__  \
        -fno-unroll-loops  \
 	  -I. -Ibpf -Iinclude -c $< -o $@
 
