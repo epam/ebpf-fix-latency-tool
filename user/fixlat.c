@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/utsname.h>
 #include <net/if.h>
 #include <time.h>
 #include <termios.h>
@@ -855,6 +856,19 @@ static int parse_port_range(const char *str, uint16_t *min, uint16_t *max) {
     return 0;
 }
 
+// The eBPF object is built with -mcpu=v4 and verified on 6.8+. Older kernels reject it with a libbpf
+// "unknown opcode" log that doesn't say why, so check the release up front.
+#define MIN_KERNEL_MAJOR 6
+#define MIN_KERNEL_MINOR 8
+
+static bool kernel_supported(const char *release)
+{
+    unsigned major = 0, minor = 0;
+    if (sscanf(release, "%u.%u", &major, &minor) != 2)
+        return true; // unrecognized format: let the loader decide
+    return major > MIN_KERNEL_MAJOR || (major == MIN_KERNEL_MAJOR && minor >= MIN_KERNEL_MINOR);
+}
+
 static void usage(const char *p){
     fprintf(stderr,
         "ebpf-fix-latency-tool v%s - eBPF FIX Protocol Latency Monitor\n\n"
@@ -923,6 +937,13 @@ int main(int argc, char **argv)
     if (port_min == 0 || port_max == 0) {
         fprintf(stderr, "Error: -p <port|range> is required\n\n");
         usage(argv[0]);
+        return 1;
+    }
+
+    struct utsname uts;
+    if (uname(&uts) == 0 && !kernel_supported(uts.release)) {
+        fprintf(stderr, "Error: kernel %s is not supported, ebpf-fix-latency-tool v%s requires Linux %d.%d or newer\n",
+                uts.release, VERSION, MIN_KERNEL_MAJOR, MIN_KERNEL_MINOR);
         return 1;
     }
 
