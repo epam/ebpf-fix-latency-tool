@@ -62,6 +62,9 @@ sudo ./ebpf-fix-latency-tool -i eth0 -p 8080 -r 5
 - `-c <cpu>` : Pin userspace thread to specific CPU core for consistent measurements (optional)
 - `-s <strategy>` : Idle strategy - `spin` (busy-spin CPU) or `backoff` (progressive backoff, default)
 - `-x <milliseconds>` : Maximum latency to track in histogram (default: 100ms)
+- `-d <seconds>` : Exit after this many seconds; the cumulative histogram is printed on exit (default: run until ESC or SIGINT)
+- `-o <file>` : On exit, write the cumulative histogram as `bucket_upper_ns count` lines
+- `-w <file>` : Write every matched request as `in_ns out_ns tag11` lines (CLOCK_MONOTONIC timestamps)
 - `-v` : Show version and exit
 
 ### Additional Examples
