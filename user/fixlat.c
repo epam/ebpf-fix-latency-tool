@@ -1029,7 +1029,8 @@ int main(int argc, char **argv)
 
     DECLARE_LIBBPF_OPTS(bpf_tc_hook, ing, .ifindex=ifindex, .attach_point=BPF_TC_INGRESS);
     DECLARE_LIBBPF_OPTS(bpf_tc_hook, egr, .ifindex=ifindex, .attach_point=BPF_TC_EGRESS);
-    bpf_tc_hook_create(&ing); // May fail if already exists, ignore
+    // One clsact qdisc serves both directions: the second create returns -EEXIST
+    bool created_clsact = bpf_tc_hook_create(&ing) == 0;
     bpf_tc_hook_create(&egr);
 
     DECLARE_LIBBPF_OPTS(bpf_tc_opts, ing_o, .prog_fd=bpf_program__fd(skel->progs.handle_ingress_headers));
@@ -1163,8 +1164,12 @@ int main(int argc, char **argv)
 
     bpf_tc_detach(&ing, &ing_o);
     bpf_tc_detach(&egr, &egr_o);
-    bpf_tc_hook_destroy(&ing);
-    bpf_tc_hook_destroy(&egr);
+    // Destroying a single attach point only flushes its filters (including other programs');
+    // the qdisc is removed only for INGRESS|EGRESS, and only if this run created it.
+    if (created_clsact) {
+        DECLARE_LIBBPF_OPTS(bpf_tc_hook, both, .ifindex=ifindex, .attach_point=BPF_TC_INGRESS | BPF_TC_EGRESS);
+        bpf_tc_hook_destroy(&both);
+    }
     fixlat_bpf__destroy(skel);
 
     // Free pending map and histogram
