@@ -2,7 +2,8 @@
 
 VERSION   := $(shell cat VERSION)
 BPF_CLANG ?= clang
-BPFTOOL   ?= $(shell find /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -1)
+# Ubuntu's /usr/sbin/bpftool is a wrapper that needs linux-tools for the running kernel, so prefer those
+BPFTOOL   ?= $(or $(shell find /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -1),$(shell command -v bpftool 2>/dev/null))
 CC        ?= cc
 CFLAGS    ?= -O2 -g -Wall -Wextra
 LDFLAGS   ?=
@@ -36,7 +37,8 @@ $(BPFOBJ): bpf/fixlat.bpf.c $(VMLINUX)
 	  -I. -Ibpf -Iinclude -c $< -o $@
 
 $(SKEL): $(BPFOBJ)
-	$(BPFTOOL) gen skeleton $< > $@
+	@test -n "$(BPFTOOL)" || { echo "bpftool not found: install it or pass BPFTOOL=/path/to/bpftool"; exit 1; }
+	$(BPFTOOL) gen skeleton $< > $@ || { rm -f $@; exit 1; }
 
 $(USEROBJ): user/fixlat.c $(SKEL)
 	$(CC) $(CFLAGS) -DVERSION="\"$(VERSION)\"" -Ibpf -Iinclude user/fixlat.c -o $@ $(PKG)
