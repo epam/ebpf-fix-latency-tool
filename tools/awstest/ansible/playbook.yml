@@ -1,0 +1,135 @@
+# Runs the end-to-end test on the hosts run.sh created. Extra vars from run.sh: repo_root, host_test.
+# Inventory vars (inventory.json): target, expect, kernel, private_ip, server_private_ip (clients),
+# results_dir, binary, scenarios_file.
+
+# Setup runs per host (strategy free): a slow host does not hold up the others
+- name: Prepare hosts
+  hosts: all
+  gather_facts: false
+  become: true
+  strategy: free
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+    - name: Gather facts
+      ansible.builtin.setup:
+        gather_subset: [min, distribution]
+    - name: Check the host runs the kernel under test
+      when: kernel != ""
+      ansible.builtin.command: uname -r
+      register: running_kernel
+      changed_when: false
+      failed_when: not running_kernel.stdout.startswith(kernel ~ ".")
+    - name: Install tc (and tar) on Amazon Linux
+      when: ansible_distribution == "Amazon"
+      ansible.builtin.dnf:
+        name: [iproute-tc, tar]
+      register: dnf_result
+      retries: 5          # cloud-init may still hold the package manager lock on first boot
+      delay: 10
+      until: dnf_result is succeeded
+    - name: Create /opt/fixlat-test
+      ansible.builtin.file:
+        path: /opt/fixlat-test/test-load
+        state: directory
+        mode: "0755"
+    - name: Copy the binary under test
+      ansible.builtin.copy:
+        src: "{{ binary }}"
+        dest: /opt/fixlat-test/ebpf-fix-latency-tool
+        mode: "0755"
+    - name: Copy host_test.py and the scenarios
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: /opt/fixlat-test/{{ item.dest }}
+        mode: "0644"
+      loop:
+        - {src: "{{ host_test }}", dest: host_test.py}
+        - {src: "{{ scenarios_file }}", dest: scenarios.json}
+    - name: Copy the load generator
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/test-load/{{ item }}"
+        dest: /opt/fixlat-test/test-load/{{ item }}
+        mode: "0644"
+      loop: [client.py, server.py]
+    - name: Record the host
+      ansible.builtin.shell: |
+        echo "kernel=$(uname -r)"
+        . /etc/os-release && echo "os=$PRETTY_NAME"
+        echo "version=$(/opt/fixlat-test/ebpf-fix-latency-tool -v 2>&1 | head -1)"
+      register: hostinfo
+      changed_when: false
+
+- name: Run the tests
+  hosts: all
+  gather_facts: false
+  become: true
+  vars:
+    scenarios: /opt/fixlat-test/scenarios.json
+    out: /opt/fixlat-test/results
+    tool: /opt/fixlat-test/ebpf-fix-latency-tool
+    ht: /opt/fixlat-test/host_test.py
+  tasks:
+    - name: Clear old results
+      ansible.builtin.shell: rm -rf {{ out }} && mkdir -p {{ out }}
+      changed_when: true
+
+    - name: Unsupported kernel is refused with a clear error
+      when: expect == "unsupported"
+      ansible.builtin.command: python3 {{ ht }} unsupported --tool {{ tool }} --out {{ out }}
+      register: r_unsupported
+      changed_when: true
+      failed_when: false
+
+    - name: Loopback smoke test
+      when: expect == "pass" and inventory_hostname in groups['servers']
+      ansible.builtin.command:
+        argv: [python3, "{{ ht }}", loopback, --tool, "{{ tool }}", --scenarios, "{{ scenarios }}", --out, "{{ out }}"]
+      register: r_loopback
+      changed_when: true
+      failed_when: false
+
+    - name: Start the tool and server.py on servers (background)
+      when: expect == "pass" and inventory_hostname in groups['servers']
+      ansible.builtin.command:
+        argv: [python3, "{{ ht }}", serve, --tool, "{{ tool }}", --scenarios, "{{ scenarios }}", --out, "{{ out }}"]
+      async: 1800
+      poll: 0
+      register: serve_job
+      changed_when: true
+
+    - name: Drive traffic from clients to their server
+      when: inventory_hostname in groups['clients']
+      ansible.builtin.command:
+        argv: [python3, "{{ ht }}", drive, --host, "{{ server_private_ip }}", --scenarios, "{{ scenarios }}", --out, "{{ out }}",
+               --connect-wait, "120"]
+      register: r_drive
+      changed_when: true
+      failed_when: false
+
+    - name: Wait for the servers to finish
+      when: serve_job.ansible_job_id is defined
+      ansible.builtin.async_status:
+        jid: "{{ serve_job.ansible_job_id }}"
+      register: r_serve
+      until: r_serve.finished
+      retries: 180
+      delay: 10
+      failed_when: false
+
+    - name: Save host info
+      ansible.builtin.copy:
+        dest: "{{ out }}/host.txt"
+        content: "{{ hostinfo.stdout }}\n"
+        mode: "0644"
+
+    - name: Pack results
+      ansible.builtin.command: tar -C {{ out }} -cf /opt/fixlat-test/{{ inventory_hostname }}.tar .
+      changed_when: true
+
+    - name: Fetch results
+      ansible.builtin.fetch:
+        src: /opt/fixlat-test/{{ inventory_hostname }}.tar   # unique name: fetch stages files by basename
+        dest: "{{ results_dir }}/{{ inventory_hostname }}.tar"
+        flat: true

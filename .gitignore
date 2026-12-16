@@ -26,3 +26,10 @@ build/
 *.swo
 *~
 .DS_Store
+
+# AWS end-to-end test runs (state, keys, results) and any stray Terraform files
+tools/awstest/work/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
