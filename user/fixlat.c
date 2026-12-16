@@ -748,6 +748,7 @@ static void snapshot(int fd_stats, double elapsed_sec) {
             st.cb_clobbered += percpu_stats[i].cb_clobbered;
             st.tag11_too_long += percpu_stats[i].tag11_too_long;
             st.parser_stuck += percpu_stats[i].parser_stuck;
+            st.scan_truncated += percpu_stats[i].scan_truncated;
         }
     }
 
@@ -799,11 +800,12 @@ static void snapshot(int fd_stats, double elapsed_sec) {
     printf("\n");
 
     // Errors (only show if non-zero)
-    if (st.cb_clobbered || st.tag11_too_long || st.parser_stuck) {
-        printf("[ERRORS] cb_clobbered=%llu tag11_too_long=%llu parser_stuck=%llu\n",
+    if (st.cb_clobbered || st.tag11_too_long || st.parser_stuck || st.scan_truncated) {
+        printf("[ERRORS] cb_clobbered=%llu tag11_too_long=%llu parser_stuck=%llu scan_truncated=%llu\n",
             (unsigned long long)st.cb_clobbered,
             (unsigned long long)st.tag11_too_long,
-            (unsigned long long)st.parser_stuck);
+            (unsigned long long)st.parser_stuck,
+            (unsigned long long)st.scan_truncated);
     }
 
     // Pending map health (show if evictions occurred or approaching limit)
@@ -995,55 +997,21 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    // Populate ingress jump table with tail call programs (indices 1-7 for payload scanning)
-    int ingress_jump_table_fd = bpf_map__fd(skel->maps.ingress_jump_table);
-    __u32 idx;
-    int prog_fd;
-
-    idx = 1; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_1);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 2; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_2);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 3; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_3);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 4; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_4);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 5; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_5);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 6; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_6);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 7; prog_fd = bpf_program__fd(skel->progs.handle_ingress_payload_7);
-    bpf_map_update_elem(ingress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    // Populate egress jump table with tail call programs (indices 1-7 for payload scanning)
-    int egress_jump_table_fd = bpf_map__fd(skel->maps.egress_jump_table);
-
-    idx = 1; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_1);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 2; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_2);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 3; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_3);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 4; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_4);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 5; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_5);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 6; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_6);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
-
-    idx = 7; prog_fd = bpf_program__fd(skel->progs.handle_egress_payload_7);
-    bpf_map_update_elem(egress_jump_table_fd, &idx, &prog_fd, BPF_ANY);
+    // Populate both jump tables with the payload stages (slots 1..FIXLAT_PAYLOAD_STAGES)
+    const char *dirs[] = { "ingress", "egress" };
+    int jump_fds[] = { bpf_map__fd(skel->maps.ingress_jump_table), bpf_map__fd(skel->maps.egress_jump_table) };
+    for (int d = 0; d < 2; d++) {
+        for (__u32 idx = 1; idx <= FIXLAT_PAYLOAD_STAGES; idx++) {
+            char name[64];
+            snprintf(name, sizeof(name), "handle_%s_payload_%u", dirs[d], idx);
+            struct bpf_program *prog = bpf_object__find_program_by_name(skel->obj, name);
+            int prog_fd = prog ? bpf_program__fd(prog) : -1;
+            if (prog_fd < 0 || bpf_map_update_elem(jump_fds[d], &idx, &prog_fd, BPF_ANY) != 0) {
+                fprintf(stderr, "Failed to add %s to the jump table\n", name);
+                return 1;
+            }
+        }
+    }
 
     int ifindex = if_nametoindex(iface);
     if (!ifindex){ fprintf(stderr,"unknown iface %s\n", iface); return 1; }
