@@ -26,3 +26,13 @@ build/
 *.swo
 *~
 .DS_Store
+
+# AWS end-to-end test runs (state, keys, results) and any stray Terraform files
+tools/awstest/work/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# Claude Code: personal settings stay local (skills in .claude/skills are shared)
+.claude/settings.local.json

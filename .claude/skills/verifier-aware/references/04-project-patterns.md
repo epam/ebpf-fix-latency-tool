@@ -1,0 +1,99 @@
+# 04 — Project patterns in `bpf/fixlat.bpf.c`
+
+Each pattern: the shape, what the verifier knows at each step, and what stops holding if you remove or change it. These are worked examples of the reasoning in [01-mechanics.md](01-mechanics.md), not rules. Refer to code by function name; line numbers drift.
+
+Program layout: `handle_{ingress,egress}_headers` → `validate_and_scan()` (parses Ethernet/VLAN/IPv4/TCP from the linear area, filters, seeds `skb->cb`) → `bpf_tail_call` into `handle_{ingress,egress}_payload_1..7` → each calls `handle_payload_chunk()`, which scans one chunk and tail-calls the next. Maps: `cfg_map` (array), `stats_map` and `chunk_map` (per-CPU arrays), two ring buffers, two prog arrays.
+
+## Pattern 1: header parsing with `(p + 1) > data_end`
+
+```c
+struct ethhdr *eth = data_start;
+if ((void *)(eth + 1) > data_end) return TC_ACT_OK;
+...
+__u32 ihl = (__u32)ip->ihl * 4;
+if (ihl < sizeof(*ip) || (void *)ip + ihl > data_end) return TC_ACT_OK;
+struct tcphdr *tcp = (struct tcphdr *)((__u8 *)ip + ihl);
+if ((void *)(tcp + 1) > data_end) return TC_ACT_OK;
+```
+
+- `data_start` is `PTR_TO_PACKET` with range 0. The compare sets the alias group's range on the fall-through, so `eth->h_proto` (offset 12, size 2) is provable.
+- `ip->ihl` is a 4-bit field, so `ihl*4` is in `[0, 60]` with the low two bits known zero. `ihl < sizeof(*ip)` removes the "ihl = 0" case the verifier can't rule out by itself; `ip + ihl > data_end` bounds the *variable* offset against the end. Both are needed: the second alone permits `tcp` to alias or precede the IP header.
+- `tcp` is a new variable-offset pointer and gets its own `data_end` compare; the earlier range doesn't transfer.
+- The `(void *)` casts normalize the comparison so clang emits the pointer-vs-`data_end` shape the verifier recognizes.
+- `headers_len = (u8 *)tcp - (u8 *)data_start + doff` is a pointer difference, i.e. an *unbounded scalar*. That is fine because it is only stored to `cb` and re-bounded by the next program from `skb->len`; using it as an offset in this program would need a bound.
+- This parser only sees the linear area. IPv6, IP options beyond what `ihl` covers, and headers in paged data are out of scope by construction.
+
+## Pattern 2: bounding a length derived from unknowns
+
+```c
+__u32 base = skb->cb[CB_SCAN_START];        // unknown u32
+__u32 len  = skb->len;                      // unknown u32
+if (base >= len) return TC_ACT_OK;
+__u32 last = len - base - 1;                // unknown, but non-wrapping given the check above
+if (last >= CHUNK_LEN) last = CHUNK_LEN - 1;
+asm volatile("" : "+r"(last));              // keep the next check from being optimized away
+if (last >= CHUNK_LEN) return TC_ACT_OK;
+__u32 n = last + 1;                         // verifier: n in [1, CHUNK_LEN]
+```
+
+- `base < len` relates two unknowns, which the verifier can't use to bound `len - base`. The clamp to a **constant** is what produces a bound.
+- What the bytecode shows (clang 19, Dec 2026): the clamp's own branch is what bounds the register, in both the v1 and the v4 build. The `asm volatile` re-check is insurance for codegen where the clamp compares some other register than the one passed on, and it only helps if the re-check itself lands on the passed register. Under v1 it landed on a zero-extended copy (see the last point of this pattern); under v4 it lands on the passed register.
+- Doing the arithmetic on `last = n - 1` rather than `n` gives the verifier an upper bound it can derive on every kernel in range (the source comment says older verifiers bound it from above only) and `n = last + 1` then has `umin = 1`, satisfying the non-zero `ARG_CONST_SIZE`.
+- If this section is refactored, `verify.sh` on the **6.8** floor kernel is the only authority; newer kernels deduce more and will pass code 6.8 rejects.
+- Clang can put the bound on a different register from the one it passes on. With 32-bit values and no ALU32 (`-mcpu` below v3), it zero-extends a copy for the compare (`<<32 >>32` makes a new value, not linked to the original) and passes the original, upper bits unknown, to the helper (`R4 min value is negative`). Under v1 this code verified only because the register allocator zero-extended in place before the clamp; the asm-pinned re-check landed on a copy and proved nothing. With `-mcpu=v4` the whole sequence is 32-bit ops on one register (`w8 += w1; if w8 < 0x118 ...; w9 = w8; w9 += 1; w4 = w9`), so there is no copy to lose the bound on. Doing the arithmetic in `__u64` is the alternative if the build ever drops below v3.
+
+## Pattern 3: payload via `bpf_skb_load_bytes`, never pull
+
+```c
+struct chunk *ch = bpf_map_lookup_elem(&chunk_map, &z);
+if (!ch) return TC_ACT_OK;
+if (bpf_skb_load_bytes(skb, base, ch->b, n) != 0) { ...stat; return TC_ACT_OK; }
+```
+
+- Egress and GSO packets are usually non-linear: `data_end` covers only the head. `validate_and_scan` counts `skb->len > linear_len` as "fragmented" and reads the payload with the helper regardless.
+- The earlier design called `bpf_skb_pull_data(skb, skb->len)`. On a cloned, non-linear TCP skb that reallocates and copies in the *sender's* context, a cost and side effect outside this program, and it invalidates packet pointers. The helper copies without touching the skb. This is the reason, not a verifier limit.
+- Destination is a `PTR_TO_MAP_VALUE` of `value_size = CHUNK_LEN = 281`. The helper's size argument must be provably `≤ 281` and `≥ 1`: Pattern 2 supplies that. `CHUNK_LEN` is `PER_CALL_SCAN_DEPTH + FIXLAT_MAX_TAGVAL_LEN + 1` so a tag-11 value that begins at the end of the scanned window is still fully inside the buffer.
+- `chunk_map` is per-CPU and shared by all payload programs on that CPU. That is safe only because a TC program doesn't nest on a CPU (bottom halves are off). This is a **runtime** invariant the verifier knows nothing about; if the program were ever attached somewhere re-entrant, the buffer would be corrupted silently.
+- Reads from `buf[i]`: the verifier needs `i < 281` at each access. The scan loop has `i < 256` from the loop condition plus `if (i >= n) return`. The value loop uses `k = i + 1 + j` and checks `k >= n || k >= CHUNK_LEN` explicitly, so the bound on `k` is stated directly instead of being derived from `i` and `j` (their worst case, 255 + 1 + 23, sits right at the 281-byte limit).
+
+## Pattern 4: bounded loops and the tail-call chain
+
+```c
+#pragma clang loop unroll(disable)
+for (i = 0; i < PER_CALL_SCAN_DEPTH; i++) { if (i >= n) return TC_ACT_OK; window = (window << 8) | buf[i]; ... }
+```
+
+- `unroll(disable)` keeps the body once in the instruction stream so pruning works across iterations; unrolling 256 copies of a branchy body only multiplies what's walked. The data bytes (`window`) are consumed and discarded, so they stay imprecise; `i` is the only exact value, bounded by 256. Keep it that way: using `window` or a byte count as an index would make it precise and risk the budget.
+- Chain: `validate_and_scan` stores `cb[CB_MAGIC] = 0xBEBE`, `cb[CB_SCAN_START] = headers_len` and tail-calls slot 1. Each chunk advances `next = base + PER_CALL_SCAN_DEPTH - 3` (3 bytes of overlap so a `\x01 1 1 =` marker split across chunks isn't missed) or `base + k` after a tag, and tail-calls `idx + 1`. Reach is about 7 × 253 bytes of payload. Slot index 8 equals `max_entries`, so chunk 7's call simply fails and falls through to `return`.
+- `cb` read in a callee is a fresh unknown scalar; Pattern 2 re-bounds it. The magic marker is **not** a verifier requirement. It is a runtime guard against another program overwriting `cb`.
+- `next <= base` ("parser stuck") guards forward progress at runtime. The verifier doesn't prove termination across tail calls; the 33-call limit does.
+- The chain was born of the 5.10 floor and budget, and stays because it measured fastest: see the iterator experiment in [02-pruning-and-loops.md](02-pruning-and-loops.md).
+
+## Pattern 5: zero-init and `bpf_ringbuf_output`
+
+```c
+struct tag11_with_timestamp req = {};
+...
+bpf_ringbuf_output(ringbuf, &req, sizeof(req), BPF_RB_NO_WAKEUP);
+```
+
+- The helper reads `sizeof(req)` bytes from the stack: every byte must be initialized. `= {}` makes the whole struct known zero; the partial fill of `ord_id[]` then leaves the rest zero, which also avoids leaking stack bytes to userspace.
+- `bpf_ringbuf_output` copies, so there is no reserve/submit reference to release. Switching to `reserve`/`submit` would introduce a maybe-null pointer and a ref that must be submitted or discarded on every path, including the early `return`s in the value loop.
+- `BPF_RB_NO_WAKEUP` is a runtime performance choice (userspace busy-polls); it has no verifier effect.
+
+## Pattern 6: null-checking every lookup
+
+`st`, `cfg`, `ch` all come from lookups and are checked before use (`if (st) stat_inc(...)`). Even a per-CPU array lookup with constant key 0 returns maybe-null to the verifier. The `st` check repeats at each use rather than once because `st` is looked up before several early returns and used on later separate paths.
+
+## Pattern 7: `__always_inline`
+
+`handle_payload_chunk` and `validate_and_scan` are `__always_inline`, so the seven payload entry points and two header entry points are separate programs sharing source. Each program is verified independently with its own budget, and `idx`, `ringbuf` and `jump_table` are compile-time constants in each, so the verifier sees constants rather than unknowns. A static subprogram is verified once per call-site state; a global (non-static) one once against its argument types, so it gets none of the caller's refinements. Either way it costs a real call at run time.
+
+## Extending: questions to ask, not a checklist
+
+- New read from the packet: what proves `range ≥ off + size` on every path to it, and is it the linear area?
+- New value from `cb`, a map, or a packet byte used as offset/index/size: what constant-bounded compare or mask does the verifier see between source and use? Will clang keep it?
+- New loop or branch inside a loop: does any value in it become exact (index, size, offset)? What is the processed-insn count before and after?
+- New helper: does the floor kernel have it, what does its prototype require of each argument, does it invalidate packet pointers, does it return a reference?
+- New state across tail calls: it is unknown to the callee; re-bound it there, and decide separately what the runtime does if it is wrong.
+- After any change: `scripts/verify.sh` on the floor kernel, then newer ones.

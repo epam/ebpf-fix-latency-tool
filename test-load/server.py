@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
+"""FIX echo server: answers every NewOrderSingle with an ExecutionReport carrying the same tag 11.
+
+  server.py <host> [port]
+
+Serves one client connection, then exits. Messages may arrive split across reads or several
+per read (client --batch); each one gets its own reply.
+"""
 import socket, time, signal, sys
 
 SOH = b"\x01"  # FIX field separator
+MSG_END = b"100=XNAS" + SOH  # last field of every client message
 running = True
 
 def handle_sigint(sig, frame):
@@ -9,6 +17,13 @@ def handle_sigint(sig, frame):
     running = False
     print("\nStopping server...")
 signal.signal(signal.SIGINT, handle_sigint)
+
+def field(msg, tag, default=b""):
+    i = msg.find(SOH + tag + b"=")
+    if i < 0:
+        return default
+    start = i + len(tag) + 2
+    return msg[start:msg.find(SOH, start)]
 
 def main():
     if len(sys.argv) < 2:
@@ -33,49 +48,54 @@ def main():
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     msg_count = 0
+    buf = b""
     last_print = time.time()
     start = last_print
 
     while running:
-        data = conn.recv(2048)
+        data = conn.recv(65536)
         if not data:
-            print(f"Connection closed by client after {msg_count} messages")
+            print(f"Connection closed by client after {msg_count} messages", flush=True)
             break
+        buf += data
+        replies = []
 
-        msg_count += 1
+        while True:
+            end = buf.find(MSG_END)
+            if end < 0:
+                break
+            msg, buf = buf[:end + len(MSG_END)], buf[end + len(MSG_END):]
+            msg_count += 1
 
-        # Extract Tag 11 (ClOrdID) and Tag 34 (MsgSeqNum)
-        try:
-            clid = data.split(b"11=")[1].split(SOH)[0]
-        except Exception:
-            clid = b""
+            # Tag 11 (ClOrdID) and tag 34 (MsgSeqNum) go back in the ExecReport
+            clid = field(msg, b"11")
+            seqnum = field(msg, b"34", str(msg_count).encode())
 
-        try:
-            seqnum = data.split(b"34=")[1].split(SOH)[0]
-        except Exception:
-            seqnum = str(msg_count).encode()
+            # Send ExecReport back with reversed sender/target and additional tags
+            reply = (b"8=FIX.4.4" + SOH +
+                     b"49=SERVER" + SOH +
+                     b"56=CLIENT" + SOH +
+                     b"50=traderjoe" + SOH +
+                     b"34=" + seqnum + SOH +
+                     b"35=8" + SOH +
+                     b"11=" + clid + SOH +
+                     b"55=TSLA" + SOH +
+                     b"54=1" + SOH +         # Side=BUY
+                     b"38=10" + SOH +        # Quantity=10
+                     b"44=123.45" + SOH +    # LimitPrice=123.45
+                     b"1=DogeCoin" + SOH +
+                     b"100=XNAS" + SOH)
+            replies.append(reply)
 
-        # Send ExecReport back with reversed sender/target and additional tags
-        reply = (b"8=FIX.4.4" + SOH +
-                 b"49=SERVER" + SOH +
-                 b"56=CLIENT" + SOH +
-                 b"50=traderjoe" + SOH +
-                 b"34=" + seqnum + SOH +
-                 b"35=8" + SOH +
-                 b"11=" + clid + SOH +
-                 b"55=TSLA" + SOH +
-                 b"54=1" + SOH +         # Side=BUY
-                 b"38=10" + SOH +        # Quantity=10
-                 b"44=123.45" + SOH +    # LimitPrice=123.45
-                 b"1=DogeCoin" + SOH +
-                 b"100=XNAS" + SOH)
-        conn.sendall(reply)
+        # One send per read, so a batch of requests is answered by a batch of replies in one segment
+        if replies:
+            conn.sendall(b"".join(replies))
 
         now = time.time()
         if now - last_print >= 1.0:
             elapsed = now - start
             rate = msg_count / elapsed if elapsed > 0 else 0
-            print(f"[{elapsed:6.1f}s] total={msg_count:,}  rate={rate:,.0f} msg/s")
+            print(f"[{elapsed:6.1f}s] total={msg_count:,}  rate={rate:,.0f} msg/s", flush=True)
             last_print = now
 
     conn.close()

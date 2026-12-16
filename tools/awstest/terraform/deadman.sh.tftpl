@@ -1,0 +1,27 @@
+#!/bin/sh
+# Dead-man switch: power off ${ttl_minutes} minutes after first boot, whatever happens to the test run.
+# The instance has instance_initiated_shutdown_behavior = terminate, so power-off deletes it and its
+# volume. The deadline is stored on disk and re-armed on every boot, so a reboot (kernel pin) keeps it.
+echo $(( $(date +%s) + ${ttl_minutes} * 60 )) > /etc/fixlat-deadline
+
+cat > /usr/local/sbin/fixlat-deadman <<'EOF'
+#!/bin/sh
+left=$(( ($(cat /etc/fixlat-deadline) - $(date +%s)) / 60 ))
+if [ "$left" -lt 1 ]; then exec poweroff; fi
+exec shutdown -h +$left
+EOF
+chmod 755 /usr/local/sbin/fixlat-deadman
+
+cat > /etc/systemd/system/fixlat-deadman.service <<'EOF'
+[Unit]
+Description=fixlat e2e test: power off (terminate) at the run's deadline
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fixlat-deadman
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now fixlat-deadman.service
