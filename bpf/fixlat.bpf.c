@@ -61,6 +61,8 @@ static __always_inline void stat_inc(__u64 *field) { (*field)++; }
 
 #define CB_MAGIC        0
 #define CB_SCAN_START   1
+#define CB_TS_LO        2 // timestamp of the packet's first tag 11, 0 until one is found
+#define CB_TS_HI        3
 #define CB_MAGIC_MARKER 0xBEBE  
 #define PER_CALL_SCAN_DEPTH 256
 // A tag 11 can start at any of the PER_CALL_SCAN_DEPTH positions, so its '=' can sit 3 bytes past the last one,
@@ -183,7 +185,14 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
             return TC_ACT_OK;
         }
         if (req.ord_id_len > 0) {
-            req.timestamp_ns = bpf_ktime_get_ns();
+            // One timestamp per packet: every tag in it arrived at the same moment, and later ones skip the helper call
+            __u64 ts = ((__u64)skb->cb[CB_TS_HI] << 32) | skb->cb[CB_TS_LO];
+            if (!ts) {
+                ts = bpf_ktime_get_ns();
+                skb->cb[CB_TS_LO] = (__u32)ts;
+                skb->cb[CB_TS_HI] = (__u32)(ts >> 32);
+            }
+            req.timestamp_ns = ts;
             bpf_ringbuf_output(ringbuf, &req, sizeof(req), BPF_RB_NO_WAKEUP); // userspace busy-polls; a wakeup is an irq_work IPI on the sending CPU
 
             // Track successful tag 11 extraction
@@ -309,6 +318,8 @@ static __always_inline int validate_and_scan(struct __sk_buff *skb, void *jump_t
     // This avoids rescanning Ethernet/IP/TCP headers in tail calls
     skb->cb[CB_MAGIC]      = CB_MAGIC_MARKER;
     skb->cb[CB_SCAN_START] = headers_len;
+    skb->cb[CB_TS_LO]      = 0;
+    skb->cb[CB_TS_HI]      = 0;
 
     bpf_tail_call(skb, jump_table, 1);
     return TC_ACT_OK;

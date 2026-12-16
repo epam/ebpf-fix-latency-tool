@@ -4,7 +4,8 @@
 Loads the compiled object through bpftool (so the real verifier checks it), wires up the tail-call chain, feeds
 generated Ethernet/IPv4/TCP packets through the ingress and egress entry programs and compares the tag 11 values
 each one wrote to its ring buffer, in order, with the expected ones. The counters (inbound_total, outbound_total)
-must agree, and parser_stuck must stay 0.
+must agree, and parser_stuck must stay 0. All tags of one packet must carry the same timestamp, later than the
+previous packet's.
 
 With --bench it also reports the kernel's average run time per packet for a few typical payloads, JIT on.
 
@@ -142,6 +143,10 @@ def tag11_value(rec):
     return rec[8:8 + n]
 
 
+def tag11_timestamp(rec):
+    return struct.unpack_from('Q', rec, 0)[0]
+
+
 class Bpf:
     def __init__(self, bpftool, obj):
         self.bpftool, self.obj = bpftool, obj
@@ -208,21 +213,27 @@ def main():
                 rb = bpf.ringbuf(f'{direction}_tag11_rb')
                 rb.drain()
                 prev = bpf.stats()
+                last_ts = 0
                 for name, payload, expected, too_long in all_cases:
                     path = os.path.join(tmp, name + '.bin')
                     with open(path, 'wb') as f:
                         f.write(packet(payload))
                     bpf.prog_run(direction, path)
-                    got = [tag11_value(r) for r in rb.drain()]
+                    recs = rb.drain()
+                    got = [tag11_value(r) for r in recs]
+                    stamps = {tag11_timestamp(r) for r in recs}
+                    ts_ok = len(stamps) <= 1 and all(t > last_ts for t in stamps)
                     cur = bpf.stats()
                     counted = cur.get(counter, 0) - prev.get(counter, 0)
                     stuck = cur.get('parser_stuck', 0) - prev.get('parser_stuck', 0)
                     tl = cur.get('tag11_too_long', 0) - prev.get('tag11_too_long', 0)
                     prev = cur
-                    if got != expected or counted != len(expected) or stuck or tl != too_long:
+                    if got != expected or counted != len(expected) or stuck or tl != too_long or not ts_ok:
                         failed += 1
                         print(f'FAIL {direction} {name}: expected {expected}, got {got}, {counter} +{counted},'
-                              f' tag11_too_long +{tl} (expected +{too_long}), parser_stuck +{stuck}')
+                              f' tag11_too_long +{tl} (expected +{too_long}), parser_stuck +{stuck},'
+                              f' timestamps {sorted(stamps)} (previous {last_ts})')
+                    last_ts = max(stamps, default=last_ts)
             n = 2 * len(all_cases)
             print(f'{n - failed}/{n} packet runs extracted exactly the expected tag 11 values')
 
