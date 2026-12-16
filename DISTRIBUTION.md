@@ -32,10 +32,11 @@ Ubuntu/Debian:
 sudo apt install -y clang llvm libbpf-dev libelf-dev bpftool zlib1g-dev libzstd-dev
 ```
 
-RHEL/Amazon Linux 2023:
+Amazon Linux 2023 (default clang is 15):
 ```bash
-sudo dnf install -y clang llvm libbpf-devel kernel-devel bpftool
+sudo dnf install -y clang18 llvm18 libbpf-devel kernel-devel bpftool
 ```
+Then build with `make BPF_CLANG=clang-18`.
 
 ### Build
 

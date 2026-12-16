@@ -225,9 +225,10 @@ clang 18 or newer (the eBPF program is built with `-mcpu=v4`).
 # Ubuntu/Debian
 sudo apt install -y clang llvm libbpf-dev libelf-dev bpftool
 
-# Amazon Linux 2023 / RHEL
-sudo dnf install -y clang llvm libbpf-devel kernel-devel bpftool
+# Amazon Linux 2023 (default clang is 15)
+sudo dnf install -y clang18 llvm18 libbpf-devel kernel-devel bpftool
 ```
+On Amazon Linux 2023, build with `make BPF_CLANG=clang-18`.
 
 ### Compile
 ```bash

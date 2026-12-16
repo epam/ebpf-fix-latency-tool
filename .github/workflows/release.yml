@@ -79,8 +79,12 @@ jobs:
           CHANGELOG=$(git log --pretty=format:"- %s" --no-merges ${PREV_TAG}..HEAD)
         fi
 
-        # Save to file for multiline output
-        echo "$CHANGELOG" > changelog.txt
+        # Hand-written notes for this version, if any, go above the commit list
+        NOTES="doc/release-notes/${{ steps.version.outputs.version }}.md"
+        {
+          if [ -f "$NOTES" ]; then cat "$NOTES"; echo; echo "### Commits"; fi
+          echo "$CHANGELOG"
+        } > changelog.txt
         echo "Generated changelog with $(wc -l < changelog.txt) commits"
 
     - name: Create GitHub Release
