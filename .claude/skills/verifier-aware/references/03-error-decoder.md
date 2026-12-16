@@ -4,7 +4,7 @@ Message → what the verifier believed → fix. Wording varies by kernel; match 
 
 ## Reading the log
 
-Every processed instruction is `N: (opcode) disasm`, followed (at prune points and failures) by the register state: `R3=scalar(umax=255,var_off=(0x0; 0xff))`, `R2=pkt(id=2,off=14,r=14)`, `R0=map_value(off=0,ks=4,vs=281)`. `r=` is the proven packet range; `vs` is the map value size; `id` is the alias group. The error line follows the instruction that failed; **the state line above it is the evidence.** `from X to Y:` marks the verifier switching to a pending branch.
+Every processed instruction is `N: (opcode) disasm`, followed (at prune points and failures) by the register state: `R3=scalar(umax=255,var_off=(0x0; 0xff))`, `R2=pkt(id=2,off=14,r=14)`, `R0=map_value(off=0,ks=4,vs=284)`. `r=` is the proven packet range; `vs` is the map value size; `id` is the alias group. The error line follows the instruction that failed; **the state line above it is the evidence.** `from X to Y:` marks the verifier switching to a pending branch.
 
 Procedure: find the register named in the error → find its last state line → walk forward asking "what does the verifier know here?" → the first step where you disagree with the log is the gap in your model (usually a bound you thought you had).
 

@@ -52,19 +52,29 @@ if (bpf_skb_load_bytes(skb, base, ch->b, n) != 0) { ...stat; return TC_ACT_OK; }
 
 - Egress and GSO packets are usually non-linear: `data_end` covers only the head. `validate_and_scan` counts `skb->len > linear_len` as "fragmented" and reads the payload with the helper regardless.
 - The earlier design called `bpf_skb_pull_data(skb, skb->len)`. On a cloned, non-linear TCP skb that reallocates and copies in the *sender's* context, a cost and side effect outside this program, and it invalidates packet pointers. The helper copies without touching the skb. This is the reason, not a verifier limit.
-- Destination is a `PTR_TO_MAP_VALUE` of `value_size = CHUNK_LEN = 281`. The helper's size argument must be provably `≤ 281` and `≥ 1`: Pattern 2 supplies that. `CHUNK_LEN` is `PER_CALL_SCAN_DEPTH + FIXLAT_MAX_TAGVAL_LEN + 1` so a tag-11 value that begins at the end of the scanned window is still fully inside the buffer.
+- Destination is a `PTR_TO_MAP_VALUE` of `value_size = CHUNK_LEN = 284`. The helper's size argument must be provably `≤ 284` and `≥ 1`: Pattern 2 supplies that. `CHUNK_LEN` is `PER_CALL_SCAN_DEPTH + 3 + FIXLAT_MAX_TAGVAL_LEN + 1`: a tag can start at position 255, so its `=` is at 258 and its value and closing SOH must still be inside the buffer.
 - `chunk_map` is per-CPU and shared by all payload programs on that CPU. That is safe only because a TC program doesn't nest on a CPU (bottom halves are off). This is a **runtime** invariant the verifier knows nothing about; if the program were ever attached somewhere re-entrant, the buffer would be corrupted silently.
-- Reads from `buf[i]`: the verifier needs `i < 281` at each access. The scan loop has `i < 256` from the loop condition plus `if (i >= n) return`. The value loop uses `k = i + 1 + j` and checks `k >= n || k >= CHUNK_LEN` explicitly, so the bound on `k` is stated directly instead of being derived from `i` and `j` (their worst case, 255 + 1 + 23, sits right at the 281-byte limit).
+- Reads from `buf`: the scan loop's widest access is a u64 at `buf + i + 3` with `i ≤ 248` (loop condition `i < 256`, step 8), ending at byte 258, inside 284. The value loop uses `k = i + 1 + j` and checks `k >= n || k >= CHUNK_LEN` explicitly, so the bound on `k` is stated directly instead of being derived from `i` and `j`.
+- The u64 loads at `buf + i + 1..3` are unaligned. The verifier checks alignment of map-value accesses only under strict alignment (`BPF_F_STRICT_ALIGNMENT`, or an arch without efficient unaligned access); x86 and arm64 have it, and the JIT emits a plain load. Write them as a plain `*(__u64 *)` cast: declaring the type `aligned(1)` makes clang split each load into 8 byte loads.
+- The loads may read past `n` (the bytes actually copied) into bytes left by an earlier packet. That is memory-safe (still inside the map value) and handled logically: see Pattern 4.
 
 ## Pattern 4: bounded loops and the tail-call chain
 
 ```c
 #pragma clang loop unroll(disable)
-for (i = 0; i < PER_CALL_SCAN_DEPTH; i++) { if (i >= n) return TC_ACT_OK; window = (window << 8) | buf[i]; ... }
+for (i = 0; i < PER_CALL_SCAN_DEPTH; i += 8) {
+    if (i >= n) return TC_ACT_OK;
+    __u64 z = (*(__u64 *)(buf + i) ^ BCAST(SOH)) | (*(__u64 *)(buf + i + 1) ^ BCAST('1'))
+            | (*(__u64 *)(buf + i + 2) ^ BCAST('1')) | (*(__u64 *)(buf + i + 3) ^ BCAST('='));
+    hit = (z - K01) & ~z & K80;
+    if (hit) break;
+}
 ```
 
-- `unroll(disable)` keeps the body once in the instruction stream so pruning works across iterations; unrolling 256 copies of a branchy body only multiplies what's walked. The data bytes (`window`) are consumed and discarded, so they stay imprecise; `i` is the only exact value, bounded by 256. Keep it that way: using `window` or a byte count as an index would make it precise and risk the budget.
-- Chain: `validate_and_scan` stores `cb[CB_MAGIC] = 0xBEBE`, `cb[CB_SCAN_START] = headers_len` and tail-calls slot 1. Each chunk advances `next = base + PER_CALL_SCAN_DEPTH - 3` (3 bytes of overlap so a `\x01 1 1 =` marker split across chunks isn't missed) or `base + k` after a tag, and tail-calls `idx + 1`. Reach is about 7 × 253 bytes of payload. Slot index 8 equals `max_entries`, so chunk 7's call simply fails and falls through to `return`.
+- SWAR scan: byte j of `z` is zero only where `<SOH>11=` starts at `i + j`, and `hit` flags zero bytes. A borrow can also flag bytes above a real zero but never below, so the lowest flagged byte (found with three halving tests; BPF has no ctz) is always a real match. It measured 3× faster than the byte-at-a-time rolling window on scan-only packets and 1.5–1.75× on FIX batches (6.8, JIT, `BPF_PROG_TEST_RUN`).
+- A match whose `=` lies at or past `n` is rejected. That also rejects false matches built from stale bytes past `n`: such a match contains at least one stale byte, and any real match in the same word would sit lower and be found first. Keep this check if the scan changes.
+- `unroll(disable)` keeps the body once in the instruction stream so pruning works across iterations; unrolling a branchy body only multiplies what's walked. The loaded words are consumed and discarded, so they stay imprecise; `i` is the only exact value, bounded by 256. Keep it that way: using `z`, `hit` or a byte count as an index would make it precise and risk the budget.
+- Chain: `validate_and_scan` stores `cb[CB_MAGIC] = 0xBEBE`, `cb[CB_SCAN_START] = headers_len` and tail-calls slot 1. Each chunk tests start positions `base .. base + 255` and advances `next = base + PER_CALL_SCAN_DEPTH`, or `base + k` (the SOH closing the value) after a tag, and tail-calls `idx + 1`. The u64 loads reach 3 bytes past the last start position, so no overlap between chunks is needed. Reach is 7 × 256 bytes of payload. Slot index 8 equals `max_entries`, so chunk 7's call simply fails and falls through to `return`.
 - `cb` read in a callee is a fresh unknown scalar; Pattern 2 re-bounds it. The magic marker is **not** a verifier requirement. It is a runtime guard against another program overwriting `cb`.
 - `next <= base` ("parser stuck") guards forward progress at runtime. The verifier doesn't prove termination across tail calls; the 33-call limit does.
 - The chain was born of the 5.10 floor and budget, and stays because it measured fastest: see the iterator experiment in [02-pruning-and-loops.md](02-pruning-and-loops.md).
