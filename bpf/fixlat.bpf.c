@@ -56,10 +56,6 @@ struct {
 } stats_map SEC(".maps");
 
 
-static const __u32 TAG11 = ((__u32)SOH << 24) | ((__u32)'1' << 16) | ((__u32)'1' << 8) | ((__u32)'=');
-
-
-
 static __always_inline void stat_inc(__u64 *field) { (*field)++; }
 
 
@@ -67,8 +63,16 @@ static __always_inline void stat_inc(__u64 *field) { (*field)++; }
 #define CB_SCAN_START   1
 #define CB_MAGIC_MARKER 0xBEBE  
 #define PER_CALL_SCAN_DEPTH 256
-// A tag 11 that starts in the last scanned byte still needs its value and the closing SOH
-#define CHUNK_LEN (PER_CALL_SCAN_DEPTH + FIXLAT_MAX_TAGVAL_LEN + 1)
+// A tag 11 can start at any of the PER_CALL_SCAN_DEPTH positions, so its '=' can sit 3 bytes past the last one,
+// followed by the value and the closing SOH
+#define CHUNK_LEN (PER_CALL_SCAN_DEPTH + 3 + FIXLAT_MAX_TAGVAL_LEN + 1)
+
+// The scan tests 8 start positions per step with 64-bit word arithmetic (SWAR). Byte j of a u64 loaded from
+// buf + i is buf[i + j] only on little-endian hosts.
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the tag 11 scan assumes little-endian loads");
+#define K01 0x0101010101010101ULL
+#define K80 0x8080808080808080ULL
+#define BCAST(c) ((__u64)(c) * K01) // byte c in all 8 lanes
 
 // Per-CPU copy of the payload chunk being scanned. TC hooks run with bottom halves disabled, so they don't nest on a CPU.
 struct chunk { __u8 b[CHUNK_LEN]; };
@@ -116,21 +120,40 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
     }
 
     bool found_tag11_start = false;
-    __u32 window = 0;
     __u32 i;
+    __u64 hit = 0;
 
+    // Tests the 8 start positions i..i+7 at once: byte j of z is zero only where buf[i+j..i+j+3] is <SOH>11=.
+    // The loads at +1..+3 are unaligned, which the verifier allows for map values on x86 and arm64.
+    // The last step can read past n into bytes left by an earlier packet; see the i >= n check below.
     #pragma clang loop unroll(disable)
-    for (i = 0; i < PER_CALL_SCAN_DEPTH; i++) {
+    for (i = 0; i < PER_CALL_SCAN_DEPTH; i += 8) {
         if (i >= n)
             return TC_ACT_OK; // end of packet (normal)
-        window = (window << 8) | buf[i];
-        if (window == TAG11) { // Tag 11 begins <SOH>11=
-            found_tag11_start = true;
-            break; // i points to '='
-        }
+        __u64 z = (*(__u64 *)(buf + i)     ^ BCAST(SOH))
+                | (*(__u64 *)(buf + i + 1) ^ BCAST('1'))
+                | (*(__u64 *)(buf + i + 2) ^ BCAST('1'))
+                | (*(__u64 *)(buf + i + 3) ^ BCAST('='));
+        // High bit set in each zero byte of z. A borrow can also flag bytes above a real zero, never below,
+        // so the lowest flagged byte is always a true match.
+        hit = (z - K01) & ~z & K80;
+        if (hit)
+            break;
     }
 
-    __u32 next = base + PER_CALL_SCAN_DEPTH - 3; // back off 3 bytes to catch a tag across the chunk boundary
+    __u32 next = base + PER_CALL_SCAN_DEPTH; // every start position below this was tested
+
+    if (hit) {
+        __u32 j = 0; // index of the lowest flagged byte
+        if (!(hit & 0xffffffffULL)) { j = 4; hit >>= 32; }
+        if (!(hit & 0xffff)) { j += 2; hit >>= 16; }
+        if (!(hit & 0xff)) j += 1;
+        i += j + 3; // i points to '='
+        // A false match must include a byte past n; a real one in the same word would sit lower and win
+        if (i >= n)
+            return TC_ACT_OK; // end of packet (normal)
+        found_tag11_start = true;
+    }
 
     if (found_tag11_start) {
         struct tag11_with_timestamp req = {};

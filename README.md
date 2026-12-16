@@ -240,6 +240,13 @@ make
 make vmlinux-regenerate
 ```
 
+### Test
+```bash
+make test                # userspace unit tests
+make bpf-test            # tag 11 parser in the running kernel (root, kernel 6.8+)
+make bpf-test BENCH=1    # same, plus run time per packet for typical payloads
+```
+
 ### Build Static Binary (for distribution)
 ```bash
 make static

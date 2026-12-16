@@ -74,6 +74,10 @@ test: $(TESTOBJ) $(HDRTESTOBJ) $(PENDINGMAPTESTOBJ) $(ASCIITESTOBJ)
 	@echo "Running ASCII histogram visualization test..."
 	@./$(ASCIITESTOBJ)
 
+# Tag 11 parser regression test in the running kernel (root, 6.8+); BENCH=1 also times typical payloads
+bpf-test: $(BPFOBJ)
+	sudo python3 test/bpf_parser_test.py --obj $(BPFOBJ) --bpftool $(BPFTOOL) $(if $(BENCH),--bench)
+
 verify: $(BPFOBJ)
 	@echo "Verifying eBPF programs..."
 	@sudo $(BPFTOOL) prog loadall $(BPFOBJ) /sys/fs/bpf/fixlat_verify type tc
@@ -99,4 +103,4 @@ dist: static
 	@rm -rf ebpf-fix-latency-tool-$(VERSION)
 	@echo "Created: ebpf-fix-latency-tool-$(VERSION).zip"
 
-.PHONY: all test verify clean distclean static dist vmlinux-regenerate
+.PHONY: all test bpf-test verify clean distclean static dist vmlinux-regenerate
