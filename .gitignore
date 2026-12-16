@@ -33,3 +33,6 @@ tools/awstest/work/
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+# Claude Code: personal settings stay local (skills in .claude/skills are shared)
+.claude/settings.local.json
