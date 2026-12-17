@@ -30,7 +30,7 @@ Consequences worth keeping in mind while writing:
 
 - Program type TC (`SEC("tc")`), libbpf + CO-RE, `clang -Oz -target bpf -mcpu=v4 -fno-unroll-loops` (v4 needs clang 18+; it makes clang use 32-bit ALU ops and compares, so the code has no `<<32 >>32` zero-extension pairs).
 - Kernel floor **6.8** since version 1.0 (Amazon Linux 2 and other 5.x kernels dropped). Verified on 6.8, 6.12, 6.14 and 7.3.9. Open-coded iterators were evaluated and rejected: they verify cheaply but scan 1.5–1.8× slower than the tail-call chain. See [02-pruning-and-loops.md](references/02-pruning-and-loops.md#kernel-floor-and-the-iterator-experiment).
-- Scan structure: per direction, one header-validation entry plus 7 payload programs chained by `bpf_tail_call`, state carried in `skb->cb[]`. The payload is read with `bpf_skb_load_bytes()` into a per-CPU map buffer; the packet is never pulled or modified.
+- Scan structure: per direction, one header-validation entry plus 16 payload programs chained by `bpf_tail_call`, state carried in `skb->cb[]`. After a tag 11, a stage follows BodyLength (tag 9) to skip the rest of the message. The payload is read with `bpf_skb_load_bytes()` into a per-CPU map buffer; the packet is never pulled or modified.
 - Idioms and the reason behind each: [04-project-patterns.md](references/04-project-patterns.md).
 
 ## How to work

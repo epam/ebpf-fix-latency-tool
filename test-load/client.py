@@ -12,12 +12,17 @@ import socket
 import time
 
 SOH = b"\x01"
-REPLY_END = b"100=XNAS" + SOH  # last field of every server reply
+REPLY_END = b"100=XNAS" + SOH  # last body field of every server reply
+
+
+def fix(body: bytes) -> bytes:
+    """Frames body fields as a FIX 4.4 message: BeginString and BodyLength first, CheckSum last."""
+    msg = b"8=FIX.4.4" + SOH + b"9=" + str(len(body)).encode() + SOH + body
+    return msg + b"10=%03d" % (sum(msg) % 256) + SOH
 
 
 def new_order(i: int) -> bytes:
-    return (b"8=FIX.4.4" + SOH +
-            b"49=CLIENT" + SOH +
+    return fix(b"49=CLIENT" + SOH +
             b"56=SERVER" + SOH +
             b"50=traderjoe" + SOH +
             b"34=" + str(i + 1).encode() + SOH +
