@@ -6,6 +6,9 @@
 #endif
 
 #define FIXLAT_MAX_TAGVAL_LEN 24
+// Payload programs per direction in the tail-call chain. Each one scans 256 bytes or up to one tag 11, so this is
+// also the most tag 11 values taken from one packet. The kernel allows 33 tail calls: entry + 32 at most.
+#define FIXLAT_PAYLOAD_STAGES 16
 
 
 
@@ -39,6 +42,7 @@ struct fixlat_stats {
     __u64 tag11_too_long;       // tag 11 value exceeded max length
     __u64 parser_stuck;         // tail call made no progress
     __u64 payload_load_fail;    // bpf_skb_load_bytes() of a payload chunk failed
+    __u64 scan_truncated;       // packets with payload left unscanned after the last stage
 };
 
 struct config {

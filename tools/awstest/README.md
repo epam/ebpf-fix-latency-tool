@@ -22,7 +22,7 @@ Each "pass" target gets a server, which runs the tool plus `test-load/server.py`
   network interface, must see exactly N requests and N replies, match at least 99% of them, report no
   errors, and remove its tc hooks on exit. The client must get every reply.
 - **loopback**: the same on the server's `lo`, as a smoke test (matching on `lo` is not deterministic).
-- **batch12** is expected to fail (XFAIL): the parser extracts at most 7 tag-11 values per packet.
+- **batch12**: 12 orders per packet, within the 16 tag-11 values the parser takes from one packet.
 
 ## Safety
 

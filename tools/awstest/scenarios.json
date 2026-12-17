@@ -1,6 +1,5 @@
 [
   {"name": "single",  "port": 8081, "count": 20000, "rate": 2000, "batch": 1},
   {"name": "batch5",  "port": 8082, "count": 20000, "rate": 2000, "batch": 5},
-  {"name": "batch12", "port": 8083, "count": 6000,  "rate": 1200, "batch": 12,
-   "xfail": "at most 7 tag-11 values are extracted per packet (one per tail-call stage)"}
+  {"name": "batch12", "port": 8083, "count": 6000,  "rate": 1200, "batch": 12}
 ]

@@ -183,11 +183,12 @@ Distribution:
 
 ### Error Stats (only shown if non-zero)
 ```
-[ERRORS] cb_clobbered=0 tag11_too_long=0 parser_stuck=0
+[ERRORS] cb_clobbered=0 tag11_too_long=0 parser_stuck=0 scan_truncated=0
 ```
 - **cb_clobbered**: SKB control buffer corrupted between tail calls
 - **tag11_too_long**: Tag 11 value exceeded 24 bytes
 - **parser_stuck**: Tail call scanner made no forward progress
+- **scan_truncated**: Packets with payload left after the last stage; tag 11 values there were missed
 
 ### Pending Map Health (printed third)
 ```
@@ -326,7 +327,7 @@ The program automatically cleans up on exit (Ctrl+C or ESC key).
 - **Fragmented FIX messages**: Partially supported. If a Tag 11 field is split across TCP packets (e.g., `\x01 11=` in one packet, `ORDER123\x01` in the next), the parser will miss it. Tag 11 must be complete within a single TCP packet.
 - **Non-linear SKBs (GRO/GSO)**: The payload is copied in chunks with `bpf_skb_load_bytes()`, so non-linear packets are scanned without being modified or reallocated. They are rare on ingress (GRO) but the norm on egress (GSO). They are counted in the `fragmented` counter.
 - **Request-response model**: Expects at least one response message for each inbound request. Multiple responses per request are not explicitly handled.
-- **Max Tag 11 scanning depth**: 1792 bytes per packet (256 bytes × 7 tail call stages)
+- **Tag 11 values per packet**: at most 16, one per tail call stage; each stage scans up to 256 bytes. Payload left after the last stage is counted as `scan_truncated`.
 - **Tag 11 value length**: Maximum 24 bytes (FIXLAT_MAX_TAGVAL_LEN)
 - **Concurrent pending requests**: Maximum 16,384 unique Tag 11 values awaiting responses at any given moment (configurable via `-m`). Stale entries are automatically evicted after 500ms timeout (configurable via `-t`). When at limit, oldest entries are evicted to make room.
 - **IPv4 only**: No IPv6 support

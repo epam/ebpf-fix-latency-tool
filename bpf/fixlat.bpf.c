@@ -36,14 +36,14 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-    __uint(max_entries, 8);   /* number of tail programs */
+    __uint(max_entries, FIXLAT_PAYLOAD_STAGES + 1); // slot 0 unused, 1..N payload stages
     __type(key, __u32);
     __type(value, __u32);
 } ingress_jump_table SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-    __uint(max_entries, 8);   /* number of tail programs */
+    __uint(max_entries, FIXLAT_PAYLOAD_STAGES + 1); // slot 0 unused, 1..N payload stages
     __type(key, __u32);
     __type(value, __u32);
 } egress_jump_table SEC(".maps");
@@ -210,9 +210,13 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
         if (st) stat_inc(&st->parser_stuck);
         return TC_ACT_OK;
     }
+    if (next + 6 > len)
+        return TC_ACT_OK; // end of packet (normal): no room left for a tag, <SOH>11=X<SOH>
     skb->cb[CB_SCAN_START] = next;
 
     bpf_tail_call(skb, jump_table, idx + 1); // Tail call next chunk
+    // Reached only when the tail call fails: after the last stage, with payload still unscanned
+    if (st) stat_inc(&st->scan_truncated);
     return TC_ACT_OK;
 }
 
@@ -346,22 +350,17 @@ int handle_egress_headers(struct __sk_buff *skb)
     return validate_and_scan(skb, &egress_jump_table, false);
 }
 
-// Ingress payload scanning tail calls
-SEC("tc") int handle_ingress_payload_1(struct __sk_buff *skb) { return handle_payload_chunk(skb, 1, &ingress_tag11_rb, &ingress_jump_table, true); }
-SEC("tc") int handle_ingress_payload_2(struct __sk_buff *skb) { return handle_payload_chunk(skb, 2, &ingress_tag11_rb, &ingress_jump_table, true); }
-SEC("tc") int handle_ingress_payload_3(struct __sk_buff *skb) { return handle_payload_chunk(skb, 3, &ingress_tag11_rb, &ingress_jump_table, true); }
-SEC("tc") int handle_ingress_payload_4(struct __sk_buff *skb) { return handle_payload_chunk(skb, 4, &ingress_tag11_rb, &ingress_jump_table, true); }
-SEC("tc") int handle_ingress_payload_5(struct __sk_buff *skb) { return handle_payload_chunk(skb, 5, &ingress_tag11_rb, &ingress_jump_table, true); }
-SEC("tc") int handle_ingress_payload_6(struct __sk_buff *skb) { return handle_payload_chunk(skb, 6, &ingress_tag11_rb, &ingress_jump_table, true); }
-SEC("tc") int handle_ingress_payload_7(struct __sk_buff *skb) { return handle_payload_chunk(skb, 7, &ingress_tag11_rb, &ingress_jump_table, true); }
+// Payload stages, one ingress and one egress program each. Keep the list in step with FIXLAT_PAYLOAD_STAGES.
+#define PAYLOAD_STAGE(n) \
+    SEC("tc") int handle_ingress_payload_##n(struct __sk_buff *skb) \
+    { return handle_payload_chunk(skb, n, &ingress_tag11_rb, &ingress_jump_table, true); } \
+    SEC("tc") int handle_egress_payload_##n(struct __sk_buff *skb) \
+    { return handle_payload_chunk(skb, n, &egress_tag11_rb, &egress_jump_table, false); }
 
-// Egress payload scanning tail calls
-SEC("tc") int handle_egress_payload_1(struct __sk_buff *skb) { return handle_payload_chunk(skb, 1, &egress_tag11_rb, &egress_jump_table, false); }
-SEC("tc") int handle_egress_payload_2(struct __sk_buff *skb) { return handle_payload_chunk(skb, 2, &egress_tag11_rb, &egress_jump_table, false); }
-SEC("tc") int handle_egress_payload_3(struct __sk_buff *skb) { return handle_payload_chunk(skb, 3, &egress_tag11_rb, &egress_jump_table, false); }
-SEC("tc") int handle_egress_payload_4(struct __sk_buff *skb) { return handle_payload_chunk(skb, 4, &egress_tag11_rb, &egress_jump_table, false); }
-SEC("tc") int handle_egress_payload_5(struct __sk_buff *skb) { return handle_payload_chunk(skb, 5, &egress_tag11_rb, &egress_jump_table, false); }
-SEC("tc") int handle_egress_payload_6(struct __sk_buff *skb) { return handle_payload_chunk(skb, 6, &egress_tag11_rb, &egress_jump_table, false); }
-SEC("tc") int handle_egress_payload_7(struct __sk_buff *skb) { return handle_payload_chunk(skb, 7, &egress_tag11_rb, &egress_jump_table, false); }
+_Static_assert(FIXLAT_PAYLOAD_STAGES == 16, "add or remove PAYLOAD_STAGE lines below");
+PAYLOAD_STAGE(1)  PAYLOAD_STAGE(2)  PAYLOAD_STAGE(3)  PAYLOAD_STAGE(4)
+PAYLOAD_STAGE(5)  PAYLOAD_STAGE(6)  PAYLOAD_STAGE(7)  PAYLOAD_STAGE(8)
+PAYLOAD_STAGE(9)  PAYLOAD_STAGE(10) PAYLOAD_STAGE(11) PAYLOAD_STAGE(12)
+PAYLOAD_STAGE(13) PAYLOAD_STAGE(14) PAYLOAD_STAGE(15) PAYLOAD_STAGE(16)
 
 

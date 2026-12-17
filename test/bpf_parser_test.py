@@ -4,7 +4,7 @@
 Loads the compiled object through bpftool (so the real verifier checks it), wires up the tail-call chain, feeds
 generated Ethernet/IPv4/TCP packets through the ingress and egress entry programs and compares the tag 11 values
 each one wrote to its ring buffer, in order, with the expected ones. The counters (inbound_total, outbound_total)
-must agree, and parser_stuck must stay 0. All tags of one packet must carry the same timestamp, later than the
+must agree, parser_stuck must stay 0, and scan_truncated must count exactly the packets with more tags than stages. All tags of one packet must carry the same timestamp, later than the
 previous packet's.
 
 With --bench it also reports the kernel's average run time per packet for a few typical payloads, JIT on.
@@ -15,7 +15,7 @@ Needs root, bpftool and a kernel the tool supports (6.8+). Usage:
 import argparse, ctypes, json, mmap, os, platform, re, struct, subprocess, sys, tempfile
 
 SOH = b'\x01'
-MAX_TAGS = 7          # one per tail-call stage
+MAX_TAGS = 16         # FIXLAT_PAYLOAD_STAGES: one tag per tail-call stage
 MAX_TAGVAL_LEN = 24   # FIXLAT_MAX_TAGVAL_LEN: values this long or longer are dropped
 
 
@@ -50,7 +50,7 @@ def batch(n, pad=0):
 
 
 def cases():
-    """(name, payload, expected tag 11 values, expected tag11_too_long count).
+    """(name, payload, expected tag 11 values, expected tag11_too_long count, expected scan_truncated count).
     Payloads under 32 bytes are skipped by design, so pad."""
     v = b'ORD12345'
     tag = SOH + b'11=' + v + SOH
@@ -82,8 +82,15 @@ def cases():
         ('high_bytes', hdr + b'\x80\xff\x00\x81' * 20 + SOH + b'11=A\xff' + SOH + pad, [b'A\xff']),
         ('zero_bytes', b'\x00' * 7 + SOH + b'11=A' + SOH + pad, [b'A']),
     ]
-    out += bench_cases()
-    return [c if len(c) == 4 else c + (0,) for c in out]
+    # More tags than stages, close together: the first MAX_TAGS are taken and the rest counts as scan_truncated
+    many = [b'T%02d' % i for i in range(MAX_TAGS + 4)]
+    out.append(('many_tags', hdr + b''.join(b'11=' + t + SOH for t in many) + pad, many[:MAX_TAGS], 0, 1))
+    # Exactly MAX_TAGS: nothing is lost when the payload ends with the last tag, but bytes after it go unscanned
+    out.append(('max_tags', hdr + b''.join(b'11=' + t + SOH for t in many[:MAX_TAGS]), many[:MAX_TAGS]))
+    out.append(('max_tags_tail', hdr + b''.join(b'11=' + t + SOH for t in many[:MAX_TAGS]) + b'55=X' + SOH,
+                many[:MAX_TAGS], 0, 1))
+    out += [(n, p, e, 0, int(n == 'b_big_3500')) for n, p, e in bench_cases()]
+    return [c + (0, 0)[:5 - len(c)] for c in out]
 
 
 def ids(n):
@@ -94,9 +101,9 @@ def bench_cases():
     return [
         ('b_one_msg', batch(1), ids(1)),                                         # ~150 B
         ('b_seven_msgs', batch(7), ids(7)),                                      # ~1.1 KB
-        ('b_twelve_msgs', batch(12), ids(12)),                                   # ~1.9 KB, beyond 7 per packet
+        ('b_twelve_msgs', batch(12), ids(12)),                                   # ~1.9 KB
         ('b_notag_1400', b'8=FIX.4.4' + SOH + b'58=' + b'y' * 1386 + SOH, []),  # scan cost only
-        ('b_big_3500', batch(20, pad=30), ids(20)),                              # ~3.5 KB, GRO-sized
+        ('b_big_3500', batch(20, pad=30), ids(20)),                              # ~3.5 KB, GRO-sized, beyond 16 tags
     ]
 
 
@@ -196,7 +203,7 @@ def main():
     ap.add_argument('--obj', default=os.path.join(here, '..', 'bpf', 'fixlat.bpf.o'))
     ap.add_argument('--bpftool', default='bpftool')
     ap.add_argument('--bench', action='store_true', help='also time typical payloads')
-    # 1000 runs x 7 records stay well inside the 1 MiB ring buffer, so every timed run does the full work
+    # 1000 runs x 16 records (48 B each) stay inside the 1 MiB ring buffer, so every timed run does the full work
     ap.add_argument('--repeat', type=int, default=1000, help='runs per packet for --bench (default 1000)')
     a = ap.parse_args()
     if os.geteuid() != 0:
@@ -214,7 +221,7 @@ def main():
                 rb.drain()
                 prev = bpf.stats()
                 last_ts = 0
-                for name, payload, expected, too_long in all_cases:
+                for name, payload, expected, too_long, truncated in all_cases:
                     path = os.path.join(tmp, name + '.bin')
                     with open(path, 'wb') as f:
                         f.write(packet(payload))
@@ -227,11 +234,14 @@ def main():
                     counted = cur.get(counter, 0) - prev.get(counter, 0)
                     stuck = cur.get('parser_stuck', 0) - prev.get('parser_stuck', 0)
                     tl = cur.get('tag11_too_long', 0) - prev.get('tag11_too_long', 0)
+                    tr = cur.get('scan_truncated', 0) - prev.get('scan_truncated', 0)
                     prev = cur
-                    if got != expected or counted != len(expected) or stuck or tl != too_long or not ts_ok:
+                    if got != expected or counted != len(expected) or stuck or tl != too_long or tr != truncated \
+                            or not ts_ok:
                         failed += 1
                         print(f'FAIL {direction} {name}: expected {expected}, got {got}, {counter} +{counted},'
                               f' tag11_too_long +{tl} (expected +{too_long}), parser_stuck +{stuck},'
+                              f' scan_truncated +{tr} (expected +{truncated}),'
                               f' timestamps {sorted(stamps)} (previous {last_ts})')
                     last_ts = max(stamps, default=last_ts)
             n = 2 * len(all_cases)
