@@ -63,6 +63,9 @@ static __always_inline void stat_inc(__u64 *field) { (*field)++; }
 #define CB_SCAN_START   1
 #define CB_TS_LO        2 // timestamp of the packet's first tag 11, 0 until one is found
 #define CB_TS_HI        3
+// Offset where the FIX message holding the scan position ends and the next one starts (its "8=" byte), or 0 once
+// the message boundaries are unknown: the packet didn't start with a message, or a header didn't parse
+#define CB_MSG_END      4
 #define CB_MAGIC_MARKER 0xBEBE  
 #define PER_CALL_SCAN_DEPTH 256
 // A tag 11 can start at any of the PER_CALL_SCAN_DEPTH positions, so its '=' can sit 3 bytes past the last one,
@@ -84,6 +87,44 @@ struct {
     __type(key, __u32);
     __type(value, struct chunk);
 } chunk_map SEC(".maps");
+
+// The shortest message the header parser accepts, "8=FIX.4.4<SOH>9=1<SOH>" + 1 body byte + "10=nnn<SOH>", is 22
+// bytes, so at most 12 of them start in one chunk's PER_CALL_SCAN_DEPTH positions
+#define MAX_MSGS_PER_CHUNK 12
+#define MAX_BODYLEN_DIGITS 7
+
+// Length of the FIX message whose header starts at h, from BeginString through the checksum field:
+// "8=FIX.x.y<SOH>9=<BodyLength><SOH>" (or "8=FIXT.1.1"), BodyLength bytes, then "10=nnn<SOH>".
+// Returns 0 when the avail bytes at h hold no such header. Bytes past avail may be stale; they are read but
+// never accepted, since the header's last SOH must lie below avail.
+static __always_inline __u32 fix_msg_len(const __u8 *h, __u32 avail)
+{
+    if (*(const __u32 *)h != ('8' | '=' << 8 | 'F' << 16 | 'I' << 24) || h[4] != 'X')
+        return 0;
+    __u32 q = 9; // "8=FIX.4.4" puts the SOH at 9, "8=FIXT.1.1" at 10
+    if (h[9] != SOH) {
+        if (h[10] != SOH)
+            return 0;
+        q = 10;
+    }
+    if (h[q + 1] != '9' || h[q + 2] != '=')
+        return 0;
+    q += 3;
+    __u32 body = 0;
+    #pragma clang loop unroll(disable)
+    for (int d = 0; d < MAX_BODYLEN_DIGITS; d++, q++) {
+        __u32 c = h[q];
+        if (c == SOH)
+            break;
+        c -= '0';
+        if (c > 9)
+            return 0;
+        body = body * 10 + c;
+    }
+    if (h[q] != SOH || q >= avail || body == 0)
+        return 0;
+    return q + 1 + body + 7;
+}
 
 // Scans one chunk of the payload, copied with bpf_skb_load_bytes() so that the packet is never modified
 // (pulling a cloned, non-linear TCP skb reallocates and copies it in the sender's context).
@@ -144,13 +185,17 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
     }
 
     __u32 next = base + PER_CALL_SCAN_DEPTH; // every start position below this was tested
+    __u32 stop = PER_CALL_SCAN_DEPTH; // message boundaries below base + stop are followed before the next stage
+    bool skip_msg = false;
 
     if (hit) {
         __u32 j = 0; // index of the lowest flagged byte
         if (!(hit & 0xffffffffULL)) { j = 4; hit >>= 32; }
         if (!(hit & 0xffff)) { j += 2; hit >>= 16; }
         if (!(hit & 0xff)) j += 1;
-        i += j + 3; // i points to '='
+        i += j; // i points to the tag's SOH
+        stop = i + 1; // up to the message that holds the tag
+        i += 3; // i points to '='
         // A false match must include a byte past n; a real one in the same word would sit lower and win
         if (i >= n)
             return TC_ACT_OK; // end of packet (normal)
@@ -193,6 +238,7 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
                 skb->cb[CB_TS_HI] = (__u32)(ts >> 32);
             }
             req.timestamp_ns = ts;
+            skip_msg = true;
             bpf_ringbuf_output(ringbuf, &req, sizeof(req), BPF_RB_NO_WAKEUP); // userspace busy-polls; a wakeup is an irq_work IPI on the sending CPU
 
             // Track successful tag 11 extraction
@@ -204,6 +250,32 @@ static __always_inline int handle_payload_chunk(struct __sk_buff *skb, __u32 idx
             }
         }
     }
+
+    // Follow BodyLength (tag 9) from message to message, tag-less ones included, up to the message that holds the
+    // tag, or past the positions scanned. msg_end < base means the boundaries are unknown. A message takes at
+    // least 22 bytes, so MAX_MSGS_PER_CHUNK steps always reach stop.
+    // Verifier cost: a buffer offset, and whatever it is compared with, is tracked exactly, and values that differ
+    // between paths stop pruning. stop differs for each of the 256 tag positions and n for each tag value length,
+    // so the offset depends on neither: each step checks one cb read of msg_end against stop and makes the offset
+    // from a second read, unlinked to the first and bounded by a constant, and header bytes are bounded by len
+    // rather than n (the same limit, as they end below 256 + 21 < CHUNK_LEN). Otherwise the walk is verified once
+    // per path and the stage exceeds the 1M instruction limit.
+    #pragma clang loop unroll(disable)
+    for (int m = 0; m < MAX_MSGS_PER_CHUNK; m++) {
+        __u32 msg_end = *(volatile __u32 *)&skb->cb[CB_MSG_END];
+        if (msg_end < base || msg_end - base >= stop)
+            break;
+        msg_end = *(volatile __u32 *)&skb->cb[CB_MSG_END];
+        __u32 o = msg_end - base;
+        if (msg_end < base || o >= PER_CALL_SCAN_DEPTH)
+            break;
+        __u32 ml = fix_msg_len(buf + o, msg_end < len ? len - msg_end : 0);
+        skb->cb[CB_MSG_END] = ml ? msg_end + ml : 0;
+    }
+    __u32 msg_end = skb->cb[CB_MSG_END];
+    // Each message carries one tag 11: after taking it, skip the rest of the message unscanned
+    if (skip_msg && msg_end > next)
+        next = msg_end;
 
     if (next <= base) {
         // Insufficient forward progress - parser is stuck
@@ -324,6 +396,7 @@ static __always_inline int validate_and_scan(struct __sk_buff *skb, void *jump_t
     skb->cb[CB_SCAN_START] = headers_len;
     skb->cb[CB_TS_LO]      = 0;
     skb->cb[CB_TS_HI]      = 0;
+    skb->cb[CB_MSG_END]    = headers_len; // a message is expected to start the payload
 
     bpf_tail_call(skb, jump_table, 1);
     return TC_ACT_OK;

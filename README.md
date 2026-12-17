@@ -8,7 +8,7 @@
 
 ![Design](doc/design-diagram.png)
 
-It captures TCP packets at the kernel level, extracts all occurences of FIX Tag 11 (ClOrdID) and send them together with the packet's monotonic timestamp to user space thread. User space thread matches request-response pairs, and computes in-out latency with nanosecond precision. Latencies are collected into HDR histogram. For outbound packets only the first occurence of each FIX tag 11 is processed (assuming first message to contain ACK/NAC for each order request).
+It captures TCP packets at the kernel level, extracts the FIX Tag 11 (ClOrdID) of each message and send them together with the packet's monotonic timestamp to user space thread. User space thread matches request-response pairs, and computes in-out latency with nanosecond precision. Latencies are collected into HDR histogram. For outbound packets only the first occurence of each FIX tag 11 is processed (assuming first message to contain ACK/NAC for each order request).
 
 ![Outbound to inbound packet correlation](doc/inbound-outbound-correlation.png)
 
@@ -316,8 +316,9 @@ The program automatically cleans up on exit (Ctrl+C or ESC key).
 
 ### FIX Protocol Support
 - Searches for Tag 11 pattern: `\x01 11=<value>\x01`
+- Takes the first Tag 11 of each message and skips the rest of it, using BodyLength (Tag 9) to find where the message ends. This works while the packet starts with a message (`8=FIX` or `8=FIXT`) and every header parses; otherwise the rest of the packet is scanned through, and every Tag 11 in it is taken
 - Supports Tag 11 values up to 24 bytes
-- No FIX version restrictions (searches raw TCP payload)
+- No FIX version restrictions
 - Tag 11 must be complete within a single TCP packet (see Limitations)
 
 
@@ -327,7 +328,8 @@ The program automatically cleans up on exit (Ctrl+C or ESC key).
 - **Fragmented FIX messages**: Partially supported. If a Tag 11 field is split across TCP packets (e.g., `\x01 11=` in one packet, `ORDER123\x01` in the next), the parser will miss it. Tag 11 must be complete within a single TCP packet.
 - **Non-linear SKBs (GRO/GSO)**: The payload is copied in chunks with `bpf_skb_load_bytes()`, so non-linear packets are scanned without being modified or reallocated. They are rare on ingress (GRO) but the norm on egress (GSO). They are counted in the `fragmented` counter.
 - **Request-response model**: Expects at least one response message for each inbound request. Multiple responses per request are not explicitly handled.
-- **Tag 11 values per packet**: at most 16, one per tail call stage; each stage scans up to 256 bytes. Payload left after the last stage is counted as `scan_truncated`.
+- **One Tag 11 per message**: messages with several (e.g. NewOrderList `35=E`) yield only the first. A wrong BodyLength makes the parser skip too little, after which it scans through the rest of the packet, or too much, losing the Tag 11 values in the skipped bytes.
+- **Tag 11 values per packet**: at most 16, one per tail call stage; each stage scans up to 256 bytes, then skips to the end of the message that holds the Tag 11. Payload left after the last stage is counted as `scan_truncated`.
 - **Tag 11 value length**: Maximum 24 bytes (FIXLAT_MAX_TAGVAL_LEN)
 - **Concurrent pending requests**: Maximum 16,384 unique Tag 11 values awaiting responses at any given moment (configurable via `-m`). Stale entries are automatically evicted after 500ms timeout (configurable via `-t`). When at limit, oldest entries are evicted to make room.
 - **IPv4 only**: No IPv6 support

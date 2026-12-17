@@ -9,8 +9,14 @@ per read (client --batch); each one gets its own reply.
 import socket, time, signal, sys
 
 SOH = b"\x01"  # FIX field separator
-MSG_END = b"100=XNAS" + SOH  # last field of every client message
+MSG_END = b"100=XNAS" + SOH  # last body field of every client message; the CheckSum field after it is ignored
 running = True
+
+
+def fix(body: bytes) -> bytes:
+    """Frames body fields as a FIX 4.4 message: BeginString and BodyLength first, CheckSum last."""
+    msg = b"8=FIX.4.4" + SOH + b"9=" + str(len(body)).encode() + SOH + body
+    return msg + b"10=%03d" % (sum(msg) % 256) + SOH
 
 def handle_sigint(sig, frame):
     global running
@@ -72,8 +78,7 @@ def main():
             seqnum = field(msg, b"34", str(msg_count).encode())
 
             # Send ExecReport back with reversed sender/target and additional tags
-            reply = (b"8=FIX.4.4" + SOH +
-                     b"49=SERVER" + SOH +
+            reply = fix(b"49=SERVER" + SOH +
                      b"56=CLIENT" + SOH +
                      b"50=traderjoe" + SOH +
                      b"34=" + seqnum + SOH +

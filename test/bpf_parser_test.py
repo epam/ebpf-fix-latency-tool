@@ -4,8 +4,11 @@
 Loads the compiled object through bpftool (so the real verifier checks it), wires up the tail-call chain, feeds
 generated Ethernet/IPv4/TCP packets through the ingress and egress entry programs and compares the tag 11 values
 each one wrote to its ring buffer, in order, with the expected ones. The counters (inbound_total, outbound_total)
-must agree, parser_stuck must stay 0, and scan_truncated must count exactly the packets with more tags than stages. All tags of one packet must carry the same timestamp, later than the
-previous packet's.
+must agree, parser_stuck must stay 0, and scan_truncated must count exactly the packets with tags beyond the last
+stage's reach. All tags of one packet must carry the same timestamp, later than the previous packet's.
+
+A packet that starts with a FIX message is parsed message by message through BodyLength (tag 9): only the first tag 11
+of each message is taken. The msg_* cases tell the two modes apart with messages carrying two tag 11 values.
 
 With --bench it also reports the kernel's average run time per packet for a few typical payloads, JIT on.
 
@@ -37,12 +40,33 @@ def packet(payload):
     return eth + ip + tcp + payload
 
 
-def fix_msg(clordid, pad=0):
-    body = SOH.join([b'35=D', b'49=CLIENT', b'56=BROKER', b'34=12', b'52=20261215-12:00:00.000',
-                     b'11=' + clordid.encode(), b'55=EURUSD', b'54=1', b'38=1000000', b'40=2', b'44=1.05',
-                     b'58=' + b'x' * pad]) + SOH
-    msg = b'8=FIX.4.4' + SOH + b'9=' + str(len(body)).encode() + SOH + body
+def fix(fields, begin=b'FIX.4.4', bodylen=None):
+    """A FIX message with the given body fields; bodylen overrides the correct BodyLength."""
+    body = SOH.join(fields) + SOH
+    msg = b'8=' + begin + SOH + b'9=' + str(len(body) if bodylen is None else bodylen).encode() + SOH + body
     return msg + b'10=' + b'%03d' % (sum(msg) % 256) + SOH
+
+
+def fix_msg(clordid, pad=0):
+    return fix([b'35=D', b'49=CLIENT', b'56=BROKER', b'34=12', b'52=20261215-12:00:00.000',
+                b'11=' + clordid.encode(), b'55=EURUSD', b'54=1', b'38=1000000', b'40=2', b'44=1.05',
+                b'58=' + b'x' * pad])
+
+
+def exec_report(clordid):
+    """A ~320-byte ExecutionReport with tag 11 about 90 bytes in, as an OMS sends it."""
+    return fix([b'35=8', b'49=BROKER', b'56=CLIENT', b'34=1234', b'52=20261215-12:00:00.123456', b'1=ACCOUNT01',
+                b'6=0', b'11=' + clordid.encode(), b'14=0', b'17=EXEC000000123456', b'31=0', b'32=0',
+                b'37=OID000000123456', b'38=1000000', b'39=0', b'40=2', b'44=1.05', b'54=1', b'55=EURUSD', b'59=0',
+                b'60=20261215-12:00:00.123456', b'150=0', b'151=1000000', b'58=Order accepted by the venue'])
+
+
+HEARTBEAT = fix([b'35=0', b'49=CLIENT', b'56=BROKER', b'34=7', b'52=20261215-12:00:00.000'])
+
+
+def two_tags(a, b, **kw):
+    """A message with two tag 11 values: [a] when parsed by message, [a, b] when scanned through."""
+    return fix([b'35=D', b'11=' + a, b'55=EURUSD', b'11=' + b, b'58=two'], **kw)
 
 
 def batch(n, pad=0):
@@ -89,6 +113,37 @@ def cases():
     out.append(('max_tags', hdr + b''.join(b'11=' + t + SOH for t in many[:MAX_TAGS]), many[:MAX_TAGS]))
     out.append(('max_tags_tail', hdr + b''.join(b'11=' + t + SOH for t in many[:MAX_TAGS]) + b'55=X' + SOH,
                 many[:MAX_TAGS], 0, 1))
+    # Message by message
+    A, B, C, D = b'A1', b'B2', b'C3', b'D4'
+    hb3 = HEARTBEAT * 3
+    out += [
+        ('msg_first_11', two_tags(A, B), [A]),
+        ('msg_fixt', two_tags(A, B, begin=b'FIXT.1.1'), [A]),
+        ('msg_fix42_pair', two_tags(A, B, begin=b'FIX.4.2') + two_tags(C, D), [A, C]),
+        # Messages without tag 11, alone and in runs that cross stage boundaries, keep the parse in step
+        ('msg_hb_between', HEARTBEAT + two_tags(A, B) + HEARTBEAT * 2 + two_tags(C, D), [A, C]),
+        ('msg_hb_run', HEARTBEAT * 20 + two_tags(A, B) + hb3 + two_tags(C, D), [A, C]),
+        # Tag 11 beyond the first stage's reach, and a message whose header falls on a stage boundary
+        ('msg_late_tag', fix([b'35=D', b'58=' + b'x' * 400, b'11=' + A, b'11=' + B]) + two_tags(C, D), [A, C]),
+        ('msg_hdr_at_256', fix([b'35=0', b'58=' + b'x' * (256 - 14 - 5 - 4 - 2 - 7)]) + two_tags(A, B), [A]),
+        # Not a message start, or a header that doesn't parse: the rest of the packet is scanned through
+        ('msg_mid_start', b'58=tail of the previous message' + SOH + two_tags(A, B) + two_tags(C, D), [A, B, C, D]),
+        ('msg_bad_digits', fix([b'35=D', b'11=' + A, b'11=' + B]).replace(b'9=', b'9=0x', 1) + two_tags(C, D),
+         [A, B, C, D]),
+        ('msg_8_digits', fix([b'35=D', b'11=' + A, b'11=' + B]).replace(b'9=', b'9=000000', 1) + two_tags(C, D),
+         [A, B, C, D]),
+        ('msg_fix_lower', two_tags(A, B).replace(b'FIX', b'FIx', 1) + two_tags(C, D), [A, B, C, D]),
+        # BodyLength too short lands inside the message, where no header parses: scanned through from there
+        ('msg_len_short', two_tags(A, B, bodylen=5) + two_tags(C, D), [A, B, C, D]),
+        # BodyLength too long is trusted: the rest of the packet is skipped
+        ('msg_len_long', two_tags(A, B, bodylen=5000) + two_tags(C, D), [A]),
+        ('msg_cut_hdr', two_tags(A, B) + b'8=FIX.4.4' + SOH + b'9=12', [A]),
+        # The rest of a message is skipped, so the next tag is near: one stage per tag even with 270 bytes between
+        # tags (scanned through, that takes two). BPF_PROG_TEST_RUN takes packets up to about 3.7 KB.
+        ('msg_12_execs', b''.join(exec_report('E%02d' % i) for i in range(12)), [b'E%02d' % i for i in range(12)]),
+        ('msg_17_msgs', b''.join(two_tags(b'X%02d' % i, b'Y%02d' % i) for i in range(17)),
+         [b'X%02d' % i for i in range(16)], 0, 1),
+    ]
     out += [(n, p, e, 0, int(n == 'b_big_3500')) for n, p, e in bench_cases()]
     return [c + (0, 0)[:5 - len(c)] for c in out]
 
@@ -104,6 +159,9 @@ def bench_cases():
         ('b_twelve_msgs', batch(12), ids(12)),                                   # ~1.9 KB
         ('b_notag_1400', b'8=FIX.4.4' + SOH + b'58=' + b'y' * 1386 + SOH, []),  # scan cost only
         ('b_big_3500', batch(20, pad=30), ids(20)),                              # ~3.5 KB, GRO-sized, beyond 16 tags
+        ('b_seven_execs', b''.join(exec_report('ORD%08d' % i) for i in range(7)), ids(7)),  # ~2.2 KB
+        ('b_hb_run', HEARTBEAT * 20 + fix_msg('ORD00000000'), ids(1)),       # ~1.4 KB, mostly without tag 11
+        ('b_mid_start', b'58=' + b'y' * 60 + SOH + batch(7), ids(7)),         # not at a message start
     ]
 
 

@@ -23,6 +23,8 @@ becomes expensive when you add `arr[count] = i;`: `count` is now an index, so it
 
 Fixes in order of preference: keep the precise quantity out of the loop (index by the loop counter, aggregate after); bound with a mask (`& MASK`) instead of a branch where that suffices; hoist invariant branches out of the loop; split into tail-called programs (each has its own 1M budget). Replacing `if (x > C)` with `x &= C'` helps when the branch was splitting states.
 
+The same holds for straight-line code placed after a fan-out: every path that reaches it with a distinct precise value walks it again. A precise value can come from far away, such as a helper's size argument narrowed by later compares. Keep code after a fan-out off such values, or make it re-read them from ctx, which the verifier cannot link to the earlier copy (Pattern 4b in [04-project-patterns.md](04-project-patterns.md)).
+
 Diagnosing: `scripts/verify.sh --verbose`; the log reports processed insns and the program (SEC) that blew up. Then ask what changed in precision, liveness or branch count inside the loop.
 
 ## Limits
